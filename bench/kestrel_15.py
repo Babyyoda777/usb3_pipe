@@ -1,0 +1,210 @@
+#!/usr/bin/env python3
+
+#
+# This file is part of USB3-PIPE project.
+#
+# SPDX-License-Identifier: BSD-2-Clause
+
+"""USB3-PIPE on the Kestrel-15 carrier (custom SoM, Gowin GW5AT-15 MG132, GTR12 Q0 lane 0).
+
+Direct USB-C connection (HD3SS3220 SuperSpeed mux), GTR12 reference clock: 125MHz oscillator on
+REFCLK0 (PCIe_CLK0 net of the carrier), QPLL0 (hardware-validated settings of the GW5AT-15, see
+doc/manual/09_boards.md). Gen 1x1 (5Gbps) only: the GW5AT-15 has a single GTR12 quad.
+
+Derived from bench/sipeed_tang_mega_138k_pro.py. Clocking (slow fabric): the PIPE and the SerDes
+datapath run on the GTR12 TX clock at 125MHz, the LTSSM/Link Layer/Core/SoC in sys at 62.5MHz on
+64-bit Link Layer words. The sys clock comes from an external differential oscillator (200MHz
+LVDS) through a PLL: it must be accurate (the sys/TX clock domain crossing assumes the 2:1
+frequency ratio), the internal oscillator (+/-5%) is not suitable.
+
+No bridge by default (UARTBone/JTAGBone need pins: --no-uartbone is the default here), so the
+examples that only need libusb run as is: `loopback` with bench/usb3_bulk.py.
+
+Build: ./bench/kestrel_15.py --build [--example <name>]. Shared options: bench/usb3_soc.py.
+The bitstream (.fs) is loaded with openFPGALoader (--load is not usable: it expects a .bit).
+
+Check before the first build, the values marked EDIT below:
+- the Gowin device name/part number (copy them from the .gprj of a working GUI project),
+- the liteiclink `gtr12_primitives` and GW5APLL device name handling for the GW5AT-15,
+- the pins (clock, LEDs).
+"""
+
+import argparse
+
+import common # Repository root on the path.
+
+from migen import *
+
+from litex.gen import *
+
+from litex.build.generic_platform import Pins, Subsignal, IOStandard, Misc
+from litex.build.gowin.platform   import GowinPlatform
+
+from litex.soc.cores.clock.gowin_gw5a import GW5APLL
+
+from usb3_pipe import GW5USB3SerDes
+
+from usb3_soc import USB3BaseSoC, add_usb3_device, usb3_analyzer
+from usb3_soc import usb3_soc_args, usb3_soc_argdict, usb3_soc_build
+
+# Platform -----------------------------------------------------------------------------------------
+
+# EDIT: copy both values from the <Device .../> line of the .gprj of a working GUI project.
+GW5AT15_DEVICE     = "GW5AT-LV15MG132C1/I0" # Part number.
+GW5AT15_DEVICENAME = "GW5AT-15"             # Device name/version as shown by the IDE.
+
+CLK_FREQ = 200e6
+
+_io = [
+    # 200MHz differential oscillator (LVDS, 3.3V supply) on the IOL_CLK0 pair (dedicated SSPI pins:
+    # "Use SSPI as regular IO" is enabled below). EDIT if the SoM routes it elsewhere.
+    ("clk200", 0,
+        Subsignal("p", Pins("H3")),
+        Subsignal("n", Pins("H2")),
+        IOStandard("LVDS25"),
+        Misc("PULL_MODE=NONE"),
+    ),
+
+    # Leds (active high, pin -> 1k -> LED -> GND). Bank 1: VCCIO1 must be 3.3V (CN3 shunt).
+    ("led", 0, Pins("M8"),  IOStandard("LVCMOS33"), Misc("DRIVE=8")), # IO_11A, red LED1.
+    ("led", 1, Pins("J12"), IOStandard("LVCMOS33"), Misc("DRIVE=8")), # IO_31A, white LED2.
+]
+
+class Platform(GowinPlatform):
+    default_clk_name   = "clk200"
+    default_clk_period = 1e9/CLK_FREQ
+
+    def __init__(self, toolchain="gowin"):
+        GowinPlatform.__init__(self, GW5AT15_DEVICE, _io, [], toolchain=toolchain,
+            devicename=GW5AT15_DEVICENAME)
+        # Dual-purpose pins used as regular IO (the oscillator is on SSPI pins, the PMOD on MSPI).
+        # EDIT if the Gowin options have another name in your LiteX version.
+        self.toolchain.options["use_sspi_as_gpio"] = 1
+        self.toolchain.options["use_mspi_as_gpio"] = 1
+
+# CRG ----------------------------------------------------------------------------------------------
+
+class _CRG(LiteXModule):
+    def __init__(self, platform, sys_clk_freq):
+        self.rst    = Signal()
+        self.cd_sys = ClockDomain()
+        self.cd_por = ClockDomain()
+
+        # # #
+
+        # Differential oscillator input.
+        clk_pads = platform.request("clk200")
+        clk200   = Signal()
+        self.specials += Instance("TLVDS_IBUF", i_I=clk_pads.p, i_IB=clk_pads.n, o_O=clk200)
+        platform.add_period_constraint(clk_pads.p, 1e9/CLK_FREQ)
+
+        # Power on reset (the GW5A PLLs need a long reset after power-up).
+        por_count = Signal(16, reset=2**16-1)
+        por_done  = Signal()
+        self.comb += [
+            self.cd_por.clk.eq(clk200),
+            por_done.eq(por_count == 0),
+        ]
+        self.sync.por += If(~por_done, por_count.eq(por_count - 1))
+
+        # PLL.
+        self.pll = pll = GW5APLL(devicename=platform.devicename, device=platform.device, name="pll")
+        pll.vco_freq_range = (700e6, 1400e6) # GW5AT-15 PLL VCO range (DS981), EDIT if rejected.
+        self.comb += pll.reset.eq(~por_done | self.rst)
+        pll.register_clkin(clk200, CLK_FREQ)
+        pll.create_clkout(self.cd_sys, sys_clk_freq)
+        pll.add_generated_clock_constraints(platform) # Named PLL clocks (false paths).
+
+# SoC ----------------------------------------------------------------------------------------------
+
+class USB3SoC(USB3BaseSoC):
+    def __init__(self, platform, sys_clk_freq=62.5e6, rx_idle_source="~astat5", with_upar=True,
+        with_gtr12_debug=False, with_trace=False, with_analyzer=False, analyzer_group="link",
+        analyzer_csv="analyzer.csv", usb3_kwargs={}, **kwargs):
+        # USB3 PIPE/SerDes at 125MHz (Gen 1 32-bit words); with a lower sys_clk_freq, the PIPE runs
+        # on the GTR12 TX fabric clock ("tx" clock domain: frequency-locked to the transmitted
+        # words, no TX CDC FIFO underflow) and the LTSSM/Core/SoC in sys with 64-bit Link Layer
+        # words (the Core doesn't reach 125MHz on the GW5A fabric).
+        usb3_clk_freq = 125e6
+        phy_cd        = None if sys_clk_freq == usb3_clk_freq else "tx"
+
+        # CRG --------------------------------------------------------------------------------------
+        self.crg = _CRG(platform, sys_clk_freq)
+
+        # USB3BaseSoC ------------------------------------------------------------------------------
+        USB3BaseSoC.__init__(self, platform, sys_clk_freq, **kwargs)
+
+        # USB3 SerDes (GW5AT-15: Q0 lane 0, 125MHz REFCLK0, QPLL0 selected from the device name) ---
+        usb3_serdes = GW5USB3SerDes(platform,
+            sys_clk        = self.crg.cd_sys.clk,
+            sys_clk_freq   = usb3_clk_freq,
+            lane           = 0,
+            rx_idle_source = rx_idle_source,
+            with_upar      = with_upar,
+            upar_clk       = self.crg.cd_sys.clk, # Quad AHB/UPAR clock running from the start.
+            xcvr_cd        = "sys" if phy_cd is None else "gtr12",
+            tx_cdc         = phy_cd != "tx", # SerDes logic on the GTR12 TX clock: no TX CDC.
+            refclk         = "125M",
+            xcvr_clk_freq  = sys_clk_freq if phy_cd is not None else None, # gtr12 = sys.
+            gen2_capable   = False)
+        if phy_cd is not None:
+            # GTR12 control logic on sys (free-running), SerDes datapath on the GTR12 TX clock.
+            self.cd_gtr12 = ClockDomain()
+            self.comb += [
+                self.cd_gtr12.clk.eq(self.crg.cd_sys.clk),
+                self.cd_gtr12.rst.eq(self.crg.cd_sys.rst),
+            ]
+            usb3_serdes = ClockDomainsRenamer({"sys": phy_cd})(usb3_serdes)
+            # Link Layer words: pairs (64-bit).
+            link_words  = max(usb3_kwargs.get("link_words", 1), 2)
+            usb3_kwargs = dict(usb3_kwargs,
+                phy_cd       = phy_cd,
+                phy_clk_freq = usb3_clk_freq,
+                link_words   = link_words,
+                with_profile = False,
+                with_trace   = with_gtr12_debug or with_trace)
+
+        # USB3 (PHY, Debug, Core, Leds) ------------------------------------------------------------
+        add_usb3_device(self, usb3_serdes,
+            leds          = [platform.request("led", i) for i in range(2)],
+            leds_inverted = False,
+            **usb3_kwargs)
+
+        # GTR12 bring-up: lane status, SerDes registers access (UPAR).
+        gtr12 = usb3_serdes.gtr12
+        gtr12.add_status_csr()
+        if with_upar and ((phy_cd is None) or with_gtr12_debug):
+            gtr12.upar.add_csr()
+
+        # Analyzer ---------------------------------------------------------------------------------
+        if with_analyzer:
+            self.analyzer = usb3_analyzer(self, analyzer_group, analyzer_csv)
+
+# Build --------------------------------------------------------------------------------------------
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="USB3-PIPE on the Kestrel-15 carrier (Gowin GW5AT-15 GTR12).")
+    parser.add_argument("--sys-clk-freq",   default=62.5e6, type=float, help="System clock frequency (125MHz: PHY/Core/SoC in sys).")
+    parser.add_argument("--rx-idle-source", default="~astat5", help="RX Electrical Idle indicator (~astat5, elecidle, [~]astat<n>).")
+    parser.add_argument("--with-gtr12-debug", action="store_true", help="GTR12/PIPE bring-up debug (UPAR CSRs).")
+    parser.add_argument("--place-option",   default=2, type=int, help="Gowin place algorithm.", choices=[0, 1, 2, 3, 4])
+    parser.add_argument("--route-option",   default=1, type=int, help="Gowin route algorithm.", choices=[0, 1, 2])
+    usb3_soc_args(parser, output_dir="build/kestrel_15")
+    # No bridge pins on this target (see the header): UARTBone/JTAGBone off unless asked.
+    parser.set_defaults(no_uartbone=True, with_jtagbone=False)
+    args = parser.parse_args()
+
+    platform = Platform(toolchain="gowin")
+    platform.toolchain.options["place_option"]        = args.place_option
+    platform.toolchain.options["route_option"]        = args.route_option
+    platform.toolchain.options["replicate_resources"] = 1
+    soc = USB3SoC(platform,
+        sys_clk_freq     = args.sys_clk_freq,
+        rx_idle_source   = args.rx_idle_source,
+        with_gtr12_debug = args.with_gtr12_debug,
+        **usb3_soc_argdict(args))
+    usb3_soc_build(parser, args, soc)
+
+if __name__ == "__main__":
+    main()
