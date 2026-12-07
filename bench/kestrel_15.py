@@ -112,6 +112,9 @@ class _CRG(LiteXModule):
         pll.vco_freq_range = (700e6, 1400e6) # GW5AT-15 PLL VCO range (DS981), EDIT if rejected.
         self.comb += pll.reset.eq(~por_done | self.rst)
         pll.register_clkin(clk200, CLK_FREQ)
+        # The generated clock constraint needs a source that has a clock: the buffered net
+        # (crg_clk200) has none, the oscillator pad (create_clock on clk200_p) has.
+        pll.clkin_source = clk_pads.p
         pll.create_clkout(self.cd_sys, sys_clk_freq)
         pll.add_generated_clock_constraints(platform) # Named PLL clocks (false paths).
 
