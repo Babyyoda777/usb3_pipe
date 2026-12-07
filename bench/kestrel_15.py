@@ -50,8 +50,8 @@ from usb3_soc import usb3_soc_args, usb3_soc_argdict, usb3_soc_build
 # Platform -----------------------------------------------------------------------------------------
 
 # EDIT: copy both values from the <Device .../> line of the .gprj of a working GUI project.
-GW5AT15_DEVICE     = "GW5AT-LV15MG132C1/I0" # Part number.
-GW5AT15_DEVICENAME = "GW5AT-15"             # Device name/version as shown by the IDE.
+GW5AT15_DEVICE     = "GW5AT-LV15MG132C1/I0" # Part number (pn of the .gprj).
+GW5AT15_DEVICENAME = "GW5AT-15B"            # Device name/version (name of the .gprj).
 
 CLK_FREQ = 200e6
 
