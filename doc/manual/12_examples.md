@@ -16,6 +16,7 @@ All examples live in `usb3_core/examples.py` and every board target builds them 
 | `wishbone` | `loopback` plus a SoC bus bridge on EP0 | `litex_server --usb` |
 | `bench` | Bulk IN counter source, Bulk OUT checker | `usb3_bench.py` |
 | `cdc_uartbone` | CDC-ACM serial port carrying the SoC bus | `litex_server --uart` |
+| `cdc_hello` | CDC-ACM serial port printing a counter line | `screen /dev/ttyACM0` |
 | `console` | CDC-ACM LiteX BIOS console | `litex_term /dev/ttyACM0` |
 | `uvc` | UVC camera, test pattern, Bulk | `ffplay`, VLC |
 | `uvc_iso` | UVC camera, test pattern, Isochronous | `ffplay`, VLC |

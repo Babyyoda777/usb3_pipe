@@ -13,6 +13,7 @@ bench/alibaba_xcku3p.py, bench/sipeed_tang_mega_138k_pro.py), see doc/manual/12_
 - bench        : Vendor Bulk IN counter source, Bulk OUT counter checker (bench/usb3_bench.py).
 - cdc_uartbone : CDC-ACM serial port carrying UARTBone (litex_server --uart --uart-port
                  /dev/ttyACMx).
+- cdc_hello    : CDC-ACM serial port printing a line with a counter (screen /dev/ttyACMx).
 - console      : CDC-ACM SoC console, BIOS (litex_term /dev/ttyACMx), requires a CPU.
 - uvc          : UVC camera, YUY2 test pattern (ffplay/VLC /dev/videoX).
 - uvc_iso      : UVC camera, YUY2 test pattern, Isochronous streaming (480p60/720p30/720p60/
@@ -37,6 +38,7 @@ from usb3_core.descriptors import bulk_descriptors, USB3Descriptors, DEVICE_CLAS
 from usb3_core.cdc_acm     import USB3CDCACM, USB3CDCACMFunction
 from usb3_core.cdc_acm     import cdc_acm_interfaces, add_cdc_acm_requests
 from usb3_core.bench       import USB3Bench
+from usb3_core.hello       import USB3Hello
 from usb3_core.uvc         import USB3UVC, USB3UVCFunction, uvc_interfaces, UVC_MODES
 from usb3_core.msc         import USB3MSC, USB3MSCDRAM, msc_fat_image
 from usb3_core.wishbone    import USB3EP0Wishbone
@@ -46,6 +48,7 @@ USB3_EXAMPLES = [
     "wishbone",
     "bench",
     "cdc_uartbone",
+    "cdc_hello",
     "console",
     "uvc",
     "uvc_iso",
@@ -76,8 +79,8 @@ def add_usb3_example(soc, usb3_phy, sys_clk_freq, example="loopback", with_lpm=F
     # Link Layer words (USB3PHY link_words): 64-bit Bulk endpoints in the vendor Bulk examples, and
     # in the Mass Storage/CDC-ACM ones (32-bit functions through the endpoint converters).
     dw = 32*getattr(usb3_phy, "link_words", 1)
-    assert (dw == 32) or (example in ["loopback", "wishbone", "bench", "cdc_uartbone", "console",
-        "msc", "msc_dram"])
+    assert (dw == 32) or (example in ["loopback", "wishbone", "bench", "cdc_uartbone", "cdc_hello",
+        "console", "msc", "msc_dram"])
     if example in ["console", "composite"]:
         assert soc.cpu_type is not None, f"{example} example requires a CPU (--cpu-type)."
     if example in ["msc_dram"]:
@@ -155,12 +158,15 @@ def add_usb3_example(soc, usb3_phy, sys_clk_freq, example="loopback", with_lpm=F
         soc.usb3_uvc = usb3_uvc = USB3UVC(usb3_phy, sys_clk_freq, transfer="iso", max_burst=16)
         usb3_uvc.core.add_csr(with_trace=with_trace)
 
-    # USB3 CDC-ACM serial port: SoC console or Wishbone bridge.
-    elif example in ["console", "cdc_uartbone"]:
+    # USB3 CDC-ACM serial port: SoC console, Wishbone bridge or text source.
+    elif example in ["console", "cdc_uartbone", "cdc_hello"]:
         soc.usb3_acm = usb3_acm = USB3CDCACM(usb3_phy, sys_clk_freq)
         usb3_acm.core.add_csr(with_trace=with_trace)
         if example == "console":
             add_usb3_console(soc, usb3_acm)
+        if example == "cdc_hello":
+            # Text source: screen /dev/cu.usbmodemXXXX (macOS) or /dev/ttyACMx (Linux).
+            soc.usb3_hello = USB3Hello(usb3_acm, sys_clk_freq)
         if example == "cdc_uartbone":
             # Wishbone bridge over the USB3 CDC-ACM: litex_server --uart --uart-port /dev/ttyACMx.
             soc.usb3_uartbone = usb3_uartbone = Stream2Wishbone(usb3_acm, clk_freq=sys_clk_freq)
