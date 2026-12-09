@@ -20,6 +20,11 @@ frequency ratio), the internal oscillator (+/-5%) is not suitable.
 No bridge by default (UARTBone/JTAGBone need pins: --no-uartbone is the default here), so the
 examples that only need libusb run as is: `loopback` with bench/usb3_bulk.py.
 
+Own logic (SystemVerilog or Verilog): ./bench/kestrel_15.py --build --example bulk_user
+--user-rtl examples/rtl/user_logic.sv connects the module `user_logic` (--user-top) to the Bulk IN
+and Bulk OUT endpoint streams, see that file for the ports (DW parameter, valid/ready streams, sys
+clock domain).
+
 Build: ./bench/kestrel_15.py --build [--example <name>]. Shared options: bench/usb3_soc.py.
 The bitstream (.fs) is loaded with openFPGALoader (--load is not usable: it expects a .bit).
 
@@ -29,6 +34,7 @@ Check before the first build, the values marked EDIT below:
 - the pins (clock, LEDs).
 """
 
+import os
 import argparse
 
 import common # Repository root on the path.
@@ -123,7 +129,8 @@ class _CRG(LiteXModule):
 class USB3SoC(USB3BaseSoC):
     def __init__(self, platform, sys_clk_freq=62.5e6, rx_idle_source="~astat5", with_upar=True,
         with_gtr12_debug=False, with_trace=False, with_analyzer=False, analyzer_group="link",
-        analyzer_csv="analyzer.csv", usb3_kwargs={}, **kwargs):
+        analyzer_csv="analyzer.csv", usb3_kwargs={}, user_rtl=None, user_top="user_logic",
+        **kwargs):
         # USB3 PIPE/SerDes at 125MHz (Gen 1 32-bit words); with a lower sys_clk_freq, the PIPE runs
         # on the GTR12 TX fabric clock ("tx" clock domain: frequency-locked to the transmitted
         # words, no TX CDC FIFO underflow) and the LTSSM/Core/SoC in sys with 64-bit Link Layer
@@ -179,6 +186,31 @@ class USB3SoC(USB3BaseSoC):
         if with_upar and ((phy_cd is None) or with_gtr12_debug):
             gtr12.upar.add_csr()
 
+        # User logic (Verilog/SystemVerilog) on the Bulk endpoints ---------------------------------
+        if user_rtl is not None:
+            assert hasattr(self, "usb3_core") and len(self.usb3_core.endpoints) == 2, \
+                "--user-rtl requires a vendor Bulk example (--example bulk_user)."
+            tx = self.usb3_core.endpoints[0].sink   # To the host (Bulk IN).
+            rx = self.usb3_core.endpoints[1].source # From the host (Bulk OUT).
+            platform.add_source(os.path.abspath(user_rtl))
+            self.specials += Instance(user_top,
+                p_DW         = len(tx.data),
+                i_clk        = ClockSignal("sys"),
+                i_rst        = ResetSignal("sys"),
+                i_usb_ready  = self.usb3_phy.ready,
+                i_usb_u0     = self.usb3_phy.u0,
+                o_tx_valid   = tx.valid,
+                i_tx_ready   = tx.ready,
+                o_tx_data    = tx.data,
+                o_tx_be      = tx.be,
+                o_tx_last    = tx.last,
+                i_rx_valid   = rx.valid,
+                o_rx_ready   = rx.ready,
+                i_rx_data    = rx.data,
+                i_rx_be      = rx.be,
+                i_rx_last    = rx.last,
+            )
+
         # Analyzer ---------------------------------------------------------------------------------
         if with_analyzer:
             self.analyzer = usb3_analyzer(self, analyzer_group, analyzer_csv)
@@ -191,6 +223,8 @@ def main():
     parser.add_argument("--sys-clk-freq",   default=62.5e6, type=float, help="System clock frequency (125MHz: PHY/Core/SoC in sys).")
     parser.add_argument("--rx-idle-source", default="~astat5", help="RX Electrical Idle indicator (~astat5, elecidle, [~]astat<n>).")
     parser.add_argument("--with-gtr12-debug", action="store_true", help="GTR12/PIPE bring-up debug (UPAR CSRs).")
+    parser.add_argument("--user-rtl",       default=None, help="Verilog/SystemVerilog file with your logic (--example bulk_user), see examples/rtl/user_logic.sv.")
+    parser.add_argument("--user-top",       default="user_logic", help="Module name of the user logic (default: user_logic).")
     parser.add_argument("--place-option",   default=2, type=int, help="Gowin place algorithm.", choices=[0, 1, 2, 3, 4])
     parser.add_argument("--route-option",   default=1, type=int, help="Gowin route algorithm.", choices=[0, 1, 2])
     usb3_soc_args(parser, output_dir="build/kestrel_15")
@@ -206,6 +240,8 @@ def main():
         sys_clk_freq     = args.sys_clk_freq,
         rx_idle_source   = args.rx_idle_source,
         with_gtr12_debug = args.with_gtr12_debug,
+        user_rtl         = args.user_rtl,
+        user_top         = args.user_top,
         **usb3_soc_argdict(args))
     usb3_soc_build(parser, args, soc)
 

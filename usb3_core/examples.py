@@ -15,6 +15,8 @@ bench/alibaba_xcku3p.py, bench/sipeed_tang_mega_138k_pro.py), see doc/manual/12_
                  /dev/ttyACMx).
 - cdc_hello    : CDC-ACM serial port printing a line with a counter (screen /dev/ttyACMx).
 - bulk_hello   : Vendor Bulk IN text source, no EP0 handler (bench/usb3_read.py).
+- bulk_user    : Vendor Bulk endpoints left unconnected, for the user logic of the target (bench/
+                 kestrel_15.py --user-rtl), no EP0 handler.
 - console      : CDC-ACM SoC console, BIOS (litex_term /dev/ttyACMx), requires a CPU.
 - uvc          : UVC camera, YUY2 test pattern (ffplay/VLC /dev/videoX).
 - uvc_iso      : UVC camera, YUY2 test pattern, Isochronous streaming (480p60/720p30/720p60/
@@ -54,6 +56,7 @@ USB3_EXAMPLES = [
     "cdc_uartbone",
     "cdc_hello",
     "bulk_hello",
+    "bulk_user",
     "console",
     "uvc",
     "uvc_iso",
@@ -85,7 +88,7 @@ def add_usb3_example(soc, usb3_phy, sys_clk_freq, example="loopback", with_lpm=F
     # in the Mass Storage/CDC-ACM ones (32-bit functions through the endpoint converters).
     dw = 32*getattr(usb3_phy, "link_words", 1)
     assert (dw == 32) or (example in ["loopback", "wishbone", "bench", "cdc_uartbone", "cdc_hello",
-        "bulk_hello", "console", "msc", "msc_dram"])
+        "bulk_hello", "bulk_user", "console", "msc", "msc_dram"])
     if example in ["console", "composite"]:
         assert soc.cpu_type is not None, f"{example} example requires a CPU (--cpu-type)."
     if example in ["msc_dram"]:
