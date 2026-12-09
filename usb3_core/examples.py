@@ -14,6 +14,7 @@ bench/alibaba_xcku3p.py, bench/sipeed_tang_mega_138k_pro.py), see doc/manual/12_
 - cdc_uartbone : CDC-ACM serial port carrying UARTBone (litex_server --uart --uart-port
                  /dev/ttyACMx).
 - cdc_hello    : CDC-ACM serial port printing a line with a counter (screen /dev/ttyACMx).
+- bulk_hello   : Vendor Bulk IN text source, no EP0 handler (bench/usb3_read.py).
 - console      : CDC-ACM SoC console, BIOS (litex_term /dev/ttyACMx), requires a CPU.
 - uvc          : UVC camera, YUY2 test pattern (ffplay/VLC /dev/videoX).
 - uvc_iso      : UVC camera, YUY2 test pattern, Isochronous streaming (480p60/720p30/720p60/
@@ -28,12 +29,15 @@ from migen import *
 
 from litex.gen import *
 
+from types import SimpleNamespace
+
 from litex.soc.interconnect import stream
 from litex.soc.cores.uart   import UART, Stream2Wishbone
 
 from usb3_core.common      import endpoint_layout
 from usb3_core.device      import USB3DeviceCore
-from usb3_core.bulk        import USB3BulkIN, USB3BulkOUT, WR_IDLE_CYCLES
+from usb3_core.bulk        import USB3BulkIN, USB3BulkOUT, WR_IDLE_CYCLES, bulk_endpoint_32
+from usb3_core.bridge      import USB3BytePacker
 from usb3_core.descriptors import bulk_descriptors, USB3Descriptors, DEVICE_CLASS_IAD
 from usb3_core.cdc_acm     import USB3CDCACM, USB3CDCACMFunction
 from usb3_core.cdc_acm     import cdc_acm_interfaces, add_cdc_acm_requests
@@ -49,6 +53,7 @@ USB3_EXAMPLES = [
     "bench",
     "cdc_uartbone",
     "cdc_hello",
+    "bulk_hello",
     "console",
     "uvc",
     "uvc_iso",
@@ -80,7 +85,7 @@ def add_usb3_example(soc, usb3_phy, sys_clk_freq, example="loopback", with_lpm=F
     # in the Mass Storage/CDC-ACM ones (32-bit functions through the endpoint converters).
     dw = 32*getattr(usb3_phy, "link_words", 1)
     assert (dw == 32) or (example in ["loopback", "wishbone", "bench", "cdc_uartbone", "cdc_hello",
-        "console", "msc", "msc_dram"])
+        "bulk_hello", "console", "msc", "msc_dram"])
     if example in ["console", "composite"]:
         assert soc.cpu_type is not None, f"{example} example requires a CPU (--cpu-type)."
     if example in ["msc_dram"]:
@@ -197,6 +202,18 @@ def add_usb3_example(soc, usb3_phy, sys_clk_freq, example="loopback", with_lpm=F
             soc.comb += [
                 usb3_core.endpoints[1].source.connect(usb3_loopback.sink),
                 usb3_loopback.source.connect(usb3_core.endpoints[0].sink),
+            ]
+
+        # Text source on EP1 IN (bench/usb3_read.py): bytes packed in Bulk IN packets, without the
+        # EP0 handler (its writable descriptor memory is the suspected cause of a GowinSynthesis
+        # crash on the GW5AT-15 with the CDC-ACM examples, not confirmed).
+        if example == "bulk_hello":
+            soc.usb3_packer = packer = USB3BytePacker()
+            bulk_in = bulk_endpoint_32(soc, usb3_core.endpoints[0])
+            soc.usb3_hello = USB3Hello(SimpleNamespace(sink=packer.sink), sys_clk_freq)
+            soc.comb += [
+                packer.source.connect(bulk_in.sink),
+                usb3_core.endpoints[1].source.ready.eq(1), # Bulk OUT: ignored.
             ]
 
         # Bandwidth benchmark: EP1 IN counter source, EP2 OUT counter checker

@@ -9,6 +9,7 @@ port, to check that data of the FPGA's choice reaches the host.
     self.usb3_acm   = USB3CDCACM(usb3_phy, sys_clk_freq)
     self.usb3_hello = USB3Hello(self.usb3_acm, sys_clk_freq)
 
+The same module feeds a vendor Bulk IN endpoint in the `bulk_hello` example (bench/usb3_read.py).
 On the host: `screen /dev/cu.usbmodemXXXX` (macOS) or `/dev/ttyACM0` (Linux). The CDC-ACM function
 drops the bytes while no terminal is connected (DTR set), so the counter starts counting messages
 sent to nobody: the first line seen is not count 0.
@@ -21,9 +22,9 @@ from litex.gen import *
 # USB3 Hello ---------------------------------------------------------------------------------------
 
 class USB3Hello(LiteXModule):
-    """Sends "<prefix><count in 8 hex digits>\\r\\n" on acm.sink every `period` seconds, ignores the
-    bytes received from the host. To print your own data, replace `count` (32-bit) by a signal of
-    the design: it is sampled when a line starts."""
+    """Sends "<prefix><count in 8 hex digits>\\r\\n" on acm.sink (8-bit stream) every `period`
+    seconds, ignores the bytes received from the host when acm has a `source`. To print your own
+    data, replace `count` (32-bit) by a signal of the design: it is sampled when a line starts."""
     def __init__(self, acm, sys_clk_freq, period=0.5,
         prefix="Hello from the GW5AT-15 over USB 3: count=0x"):
         self.count = count = Signal(32) # Value printed (here: number of lines sent).
@@ -88,4 +89,5 @@ class USB3Hello(LiteXModule):
         )
 
         # Bytes from the host: ignored.
-        self.comb += acm.source.ready.eq(1)
+        if hasattr(acm, "source"):
+            self.comb += acm.source.ready.eq(1)

@@ -35,7 +35,7 @@ The options below are shared by all the targets (`usb3_soc_args` in `bench/usb3_
 | `--with-jtagbone` | off | JTAG bridge (always on for the XCKU3P target, which has no UART) |
 | `--cpu-type` | none | CPU, for the `console` and `composite` examples (`vexriscv`) |
 | `--no-core` | off | PHY only, without the device core |
-| `--example` | `loopback` | Device design: `loopback`, `wishbone`, `bench`, `cdc_uartbone`, `cdc_hello`, `console`, `uvc`, `uvc_iso`, `msc`, `msc_dram`, `composite` |
+| `--example` | `loopback` | Device design: `loopback`, `wishbone`, `bench`, `cdc_uartbone`, `cdc_hello`, `bulk_hello`, `console`, `uvc`, `uvc_iso`, `msc`, `msc_dram`, `composite` |
 | `--with-lpm` | off | U1 and U2 link power management (vendor Bulk examples) |
 | `--lean` | off | No PHY debug, throughput profile or traces (timing margin) |
 | `--max-burst` | 8 | Burst size of the Bulk endpoints: 2, 4, 8 or 16 (vendor Bulk examples) |
