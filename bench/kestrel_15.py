@@ -236,6 +236,10 @@ def main():
     platform.toolchain.options["place_option"]        = args.place_option
     platform.toolchain.options["route_option"]        = args.route_option
     platform.toolchain.options["replicate_resources"] = 1
+    # GowinSynthesis parses every file as Verilog-2001 unless told otherwise: SystemVerilog user
+    # files (logic, always_ff...) need the SystemVerilog standard (applies to all the sources).
+    if args.user_rtl is not None and args.user_rtl.lower().endswith((".sv", ".svh")):
+        platform.toolchain.options["verilog_std"] = "sysv2017"
     soc = USB3SoC(platform,
         sys_clk_freq     = args.sys_clk_freq,
         rx_idle_source   = args.rx_idle_source,
