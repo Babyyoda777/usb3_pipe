@@ -15,8 +15,9 @@ module tb_dphy_lane_ctl;
     logic [7:0] settle = 8'd20;
     logic [7:0] drain  = 8'd30;     // 150ns.
     wire        busy;
+    logic       force_arm = 1'b0;
 
-    dphy_lane_ctl dut (.clk(clk), .rst(rst), .settle(settle), .drain(drain), .lp_p(lp_p), .lp_n(lp_n),
+    dphy_lane_ctl dut (.clk(clk), .rst(rst), .settle(settle), .drain(drain), .force_arm(force_arm), .lp_p(lp_p), .lp_n(lp_n),
         .hsrx_odten(odten), .rx_drst_n(drst_n), .lp_state(lp_state), .active(active), .busy(busy), .bursts(bursts));
 
     int errors = 0;
@@ -88,6 +89,17 @@ module tb_dphy_lane_ctl;
         check(!odten, "no termination without LP-11 first");
         lp_p = 1; lp_n = 1; #200;
         check(!odten, "still idle");
+
+        // force_arm: LP-00 without a preceding LP-11 (continuous clock already running) is accepted.
+        rst = 1'b1; repeat (4) @(posedge clk); rst = 1'b0;
+        lp_p = 0; lp_n = 0; #300;
+        check(!odten, "force_arm low: still ignored");
+        force_arm = 1'b1; #60;
+        check(odten && active, "force_arm: terminated although LP-11 was never seen");
+        force_arm = 1'b0;
+        lp_p = 1; lp_n = 1; #400;
+        check(!odten && !busy, "force_arm: released on LP-11");
+        rst = 1'b1; repeat (4) @(posedge clk); rst = 1'b0; lp_p = 1; lp_n = 1; #100;
 
         // Short LP-00 abort (LP-01 then back to LP-11, never HS).
         lp_p = 0; lp_n = 1; #80; lp_p = 1; lp_n = 1; #200;

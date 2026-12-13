@@ -285,6 +285,7 @@ def main():
             pass
     elif args.cmd == "bringup":
         show(cam.record())
+        do(OP_OFF, wait=0.2)                       # Standby first: the sensor may still be streaming (FPGA reloaded).
         do(OP_CLEAR)
         do(OP_INIT, wait=args.wait)
         r = cam.record()

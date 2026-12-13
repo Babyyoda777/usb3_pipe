@@ -228,6 +228,7 @@ module camera_core #(
         for (i = 0; i < 5; i++) begin : g_lane
             dphy_lane_ctl lane (
                 .clk(clk_fast), .rst(rst_f[1]), .settle(settle_f1), .drain(drain_f1),
+                .force_arm((i == 4) ? (|lane_busy[3:0]) : 1'b0),
                 .lp_p(lp_p[i]), .lp_n(lp_n[i]),
                 .hsrx_odten(odten[i]), .rx_drst_n(drst_n[i]),
                 .lp_state(lane_lp[i]), .active(lane_active[i]), .busy(lane_busy[i]), .bursts(lane_bursts[i])

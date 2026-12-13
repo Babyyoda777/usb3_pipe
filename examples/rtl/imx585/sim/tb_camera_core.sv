@@ -109,8 +109,8 @@ module tb_camera_core;
         lp_n = lp_n & ~lanes;
     endtask
 
-    task automatic lane_eot(input [4:0] lanes);
-        lp_p = lp_p | lanes; lp_n = lp_n | lanes; #300;
+    task automatic lane_eot(input [4:0] lanes);    // LP-11, long enough for the default drain (500ns).
+        lp_p = lp_p | lanes; lp_n = lp_n | lanes; #700;
     endtask
 
     function automatic logic [7:0] ecc_dummy(input logic [7:0] di, input logic [15:0] wc);
@@ -255,6 +255,15 @@ module tb_camera_core;
 
         // 6. Commands are counted.
         check(rec[11][31:0] > 8, $sformatf("command count %0d", rec[11][31:0]));
+
+        // 7. The sensor was already streaming when the logic starts (FPGA reloaded): the clock lane is in
+        // high speed since before the reset and never shows LP-11; the data-lane bursts arm it.
+        rst = 1'b1; repeat (10) @(posedge clk); rst = 1'b0;
+        wait_idle(5);
+        check(lp_p[4] === 1'b0 && lp_n[4] === 1'b0, "clock lane still in high speed");
+        check(!hsrx_odten[4], "clock lane not terminated after the reset");
+        packet(8'h2b, 16'd4800, 16);
+        check(hsrx_odten[4], "clock lane terminated after the data-lane bursts");
 
         if (errors == 0) $display("PASS: tb_camera_core");
         else             $display("FAILED: %0d errors", errors);

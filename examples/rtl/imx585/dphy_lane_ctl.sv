@@ -5,7 +5,9 @@
 //   receivers also read as 00) -> LP-11.
 //
 //   IDLE   : termination off, reset asserted. After a stable LP-11 the lane is armed; the first
-//            LP-00 after that starts a burst.
+//            LP-00 after that starts a burst. `force_arm` arms it too: the clock lane of a sensor
+//            that kept streaming while the FPGA was reloaded never shows LP-11 (continuous clock),
+//            but the bursts of the data lanes prove that it is in high speed.
 //   SETTLE : termination on, reset asserted for `settle` cycles (the HS-ZERO time, during which
 //            the sensor transmits zeros that must not be received).
 //   ACTIVE : reset released, high-speed data flows until LP-11 is stable again.
@@ -25,6 +27,7 @@ module dphy_lane_ctl (
     input  logic        rst,
     input  logic [7:0]  settle,       // Cycles of reset after LP-00 (about 100ns).
     input  logic [7:0]  drain,        // Cycles the reset stays released after LP-11.
+    input  logic        force_arm,    // Arm without having seen LP-11 (clock lane of a sensor already streaming).
 
     input  logic        lp_p,
     input  logic        lp_n,
@@ -75,7 +78,7 @@ module dphy_lane_ctl (
                     rx_drst_n  <= 1'b0;
                     if (lp11_stable)
                         armed <= 1'b1;
-                    if (armed && lp00) begin
+                    if ((armed || force_arm) && lp00) begin
                         armed      <= 1'b0;
                         hsrx_odten <= 1'b1;
                         cnt        <= 8'd0;
