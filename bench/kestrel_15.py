@@ -87,7 +87,8 @@ _io = [
 
 CAMERA_DIR   = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "examples", "rtl", "imx585")
 CAMERA_FILES = ["camera_top.sv", "camera_core.sv", "imx585_ctrl.sv", "i2c_master.sv",
-    "imx585_init_rom.sv", "dphy_lane_ctl.sv", "csi2_probe.sv", "cdc_snapshot.sv", "mdrp_controller.v"]
+    "imx585_init_rom.sv", "dphy_lane_ctl.sv", "csi2_probe.sv", "csi2_stream.sv", "async_fifo.sv",
+    "cdc_snapshot.sv", "mdrp_controller.v"]
 CAMERA_DPHY_PADS = ["ck_p", "ck_n", "d0_p", "d0_n", "d1_p", "d1_n", "d2_p", "d2_n", "d3_p", "d3_n"]
 
 def camera_io(scl, sda, dphy):
@@ -175,7 +176,7 @@ class USB3SoC(USB3BaseSoC):
     def __init__(self, platform, sys_clk_freq=62.5e6, rx_idle_source="~astat5", with_upar=True,
         with_gtr12_debug=False, with_trace=False, with_analyzer=False, analyzer_group="link",
         analyzer_csv="analyzer.csv", usb3_kwargs={}, user_rtl=None, user_top="user_logic",
-        camera=False, **kwargs):
+        camera=False, cam_fifo_aw=9, **kwargs):
         # USB3 PIPE/SerDes at 125MHz (Gen 1 32-bit words); with a lower sys_clk_freq, the PIPE runs
         # on the GTR12 TX fabric clock ("tx" clock domain: frequency-locked to the transmitted
         # words, no TX CDC FIFO underflow) and the LTSSM/Core/SoC in sys with 64-bit Link Layer
@@ -284,6 +285,7 @@ class USB3SoC(USB3BaseSoC):
             self.specials += Instance("camera_top",
                 p_DW         = len(tx.data),
                 p_CLK_HZ     = int(sys_clk_freq),
+                p_FIFO_AW    = cam_fifo_aw,
                 i_clk        = ClockSignal("sys"),
                 i_rst        = ResetSignal("sys"),
                 i_clk_fast   = self.crg.clk200,
@@ -326,6 +328,7 @@ def main():
     parser.add_argument("--cam-scl",        default=None, help="Ball of the camera I2C SCL (--camera).")
     parser.add_argument("--cam-sda",        default=None, help="Ball of the camera I2C SDA (--camera).")
     parser.add_argument("--cam-dphy",       default=None, help="Comma separated balls of the D-PHY pads in the order ck_p,ck_n,d0_p,d0_n,d1_p,d1_n,d2_p,d2_n,d3_p,d3_n (--camera).")
+    parser.add_argument("--cam-fifo-aw",    default=9, type=int, help="Camera image FIFO depth, log2 of the words of 72 bits (9: 4KB in 2 block RAMs; a 4K RAW10 line is 4806 bytes, 10 holds one) (--camera).")
     parser.add_argument("--place-option",   default=2, type=int, help="Gowin place algorithm.", choices=[0, 1, 2, 3, 4])
     parser.add_argument("--route-option",   default=1, type=int, help="Gowin route algorithm.", choices=[0, 1, 2])
     usb3_soc_args(parser, output_dir="build/kestrel_15")
@@ -355,6 +358,7 @@ def main():
         user_rtl         = args.user_rtl,
         user_top         = args.user_top,
         camera           = args.camera,
+        cam_fifo_aw      = args.cam_fifo_aw,
         **usb3_soc_argdict(args))
     usb3_soc_build(parser, args, soc)
 
