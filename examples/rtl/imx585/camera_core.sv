@@ -8,6 +8,7 @@
 //     0x10 clear the receive counters  0x11 lane settle time = arg16[7:0] (200MHz cycles)
 //     0x14 lane drain time = arg16[7:0] (200MHz cycles the receiver reset stays released after LP-11)
 //     0x12 mDRP write (addr[7:0], data) 0x13 mDRP read (addr[7:0])
+//     0x30 image stream on (arg16[0] = 1) / off (0)
 //     0x20 send a status record
 //   Bulk IN: a 128-byte status record (16 words, one USB packet) per 0x20 command:
 //     w0  "CAM1" (low 32 bits), record number (high 32 bits)
@@ -24,6 +25,15 @@
 //     w12 first beat of the last non-RAW10 packet (csi2_probe other_beat)
 //   The record is not an atomic snapshot (the words are read while the counters run).
 //
+//   With the image stream on (command 0x30), the CSI-2 packets are also sent on Bulk IN, as records
+//   (csi2_stream.sv: a tag word {lost, N, "CSI2"}, then the N bytes of the packet padded to 8) in
+//   the same byte stream as the status records. The stream is cut into 1024-byte USB packets
+//   (tx_last every 128 words), a status record is only inserted between two image records. Status
+//   words: w1 [63] stream seen enabled by the byte-clock side, [62] stream enabled;
+//   w13 {words written [63:32], records completed [31:0]}; w14 {bad sync [63:48], cut by the hardware
+//   [47:32], cut by a full FIFO [31:16], dropped [15:0]}; w15 {words sent [63:34], FIFO high-water
+//   [31:16], bad header [15:0]}.
+//
 // Clock domains: clk (sys), clk_fast (200MHz: lane control, needs a fast reaction to LP-00),
 // rx_clk (D-PHY byte clock, only present while the sensor streams). Crossings go through
 // cdc_snapshot (multi-bit) or 2-flop synchronizers (quasi-static).
@@ -32,7 +42,8 @@ module camera_core #(
     parameter DW        = 64,
     parameter CLK_HZ    = 62_500_000,
     parameter I2C_HZ    = 100_000,
-    parameter WITH_MDRP = 1
+    parameter WITH_MDRP = 1,
+    parameter FIFO_AW   = 9
 ) (
     input  logic            clk,
     input  logic            rst,
@@ -75,7 +86,7 @@ module camera_core #(
 
     localparam [7:0] OP_I2C_WR = 8'h01, OP_I2C_RD = 8'h02, OP_INIT = 8'h03, OP_ON = 8'h04, OP_OFF = 8'h05,
                      OP_CLEAR = 8'h10, OP_SETTLE = 8'h11, OP_DRAIN = 8'h14, OP_MDRP_WR = 8'h12, OP_MDRP_RD = 8'h13,
-                     OP_REPORT = 8'h20;
+                     OP_REPORT = 8'h20, OP_STREAM = 8'h30;
 
     // Command intake --------------------------------------------------------------------------------
 
@@ -86,6 +97,8 @@ module camera_core #(
     logic [31:0] cmd_count;
     logic [7:0]  last_op;
     logic        rec_req;
+    logic        stream_en;
+    logic        flush_req;
     logic        m_host_req;
     wire  [7:0]  c_op   = cmd[7:0];
     wire  [15:0] c_addr = cmd[23:8];
@@ -282,6 +295,34 @@ module camera_core #(
         else if (alive_cnt != 0) alive_cnt <= alive_cnt - 16'd1;
     end
 
+    // Image path (rx_clk -> FIFO -> sys) ------------------------------------------------------------------
+
+    wire          img_wr_en;
+    wire  [71:0]  img_wr_data;
+    wire  [FIFO_AW:0] img_used;
+    wire  [191:0] sstat_rx;
+    logic [191:0] sstat_sys;
+    wire          img_valid;
+    wire  [71:0]  img_data;
+    logic         img_pop;
+    logic         img_flush;
+
+    csi2_stream #(.AW(FIFO_AW)) img (
+        .rx_clk(rx_clk), .en(stream_en), .clr_toggle(clr_toggle),
+        .d0(d0), .d1(d1), .d2(d2), .d3(d3), .vld(vld),
+        .fifo_wr_en(img_wr_en), .fifo_wr_data(img_wr_data), .fifo_used(img_used), .sstat(sstat_rx)
+    );
+
+    async_fifo #(.WIDTH(72), .AW(FIFO_AW)) img_fifo (
+        .wclk(rx_clk), .wrst(1'b0), .wr_en(img_wr_en), .wr_data(img_wr_data), .wr_used(img_used),
+        .rclk(clk), .rrst(img_flush), .rd_en(img_pop), .rd_valid(img_valid), .rd_data(img_data)
+    );
+
+    cdc_snapshot #(.W(192)) cdc_img (
+        .src_clk(rx_clk), .src_data(sstat_rx),
+        .dst_clk(clk), .dst_data(sstat_sys), .dst_update()
+    );
+
     // Command execution ---------------------------------------------------------------------------------
 
     logic [63:0] sys_cycles;
@@ -291,6 +332,7 @@ module camera_core #(
         m_host_req    <= 1'b0;
         rec_req       <= 1'b0;
         clr_pulse     <= 1'b0;
+        flush_req     <= 1'b0;
         sys_cycles    <= sys_cycles + 64'd1;
 
         if (rst) begin
@@ -302,6 +344,7 @@ module camera_core #(
             drain_sys    <= 8'd100;
             last_nack    <= 1'b0;
             last_i2c_rd  <= 8'd0;
+            stream_en    <= 1'b0;
             sys_cycles   <= 64'd0;
         end else begin
             case (cstate)
@@ -316,6 +359,7 @@ module camera_core #(
                             OP_SETTLE: begin settle_sys <= rx_data[39:32]; cstate <= C_IDLE; end
                             OP_DRAIN:  begin drain_sys  <= rx_data[39:32]; cstate <= C_IDLE; end
                             OP_MDRP_WR, OP_MDRP_RD: cstate <= C_MDRP;
+                            OP_STREAM: begin stream_en <= rx_data[32]; flush_req <= 1'b1; cstate <= C_IDLE; end
                             OP_REPORT: cstate <= C_REPORT;
                             default:   cstate <= C_IDLE;
                         endcase
@@ -375,7 +419,7 @@ module camera_core #(
     logic [3:0]  widx;
     logic [31:0] rec_seq;
 
-    wire [63:0] w1 = {6'd0, settle_sys, init_idx, nack_count, mdrp_last_rd, last_i2c_rd,
+    wire [63:0] w1 = {sstat_sys[160], stream_en, 4'd0, settle_sys, init_idx, nack_count, mdrp_last_rd, last_i2c_rd,
                       (WITH_MDRP != 0) ? mdrp_st_valid : 1'b0, (WITH_MDRP != 0) ? 1'b1 : 1'b0,
                       (alive_cnt != 0), ~i2c_cmd_ready, last_nack, init_done, usb_u0, usb_ready};
     // (w1 packs to 64 bits: 6 + 8 + 10 + 16 + 8 + 8 + 8 flag bits.)
@@ -396,33 +440,74 @@ module camera_core #(
             4'd10:   word = sys_cycles;
             4'd11:   word = {16'd0, drain_sys, last_op, cmd_count};
             4'd12:   word = stat_sys[351:288];
+            4'd13:   word = {sstat_sys[159:128], sstat_sys[31:0]};                                  // words written | records completed
+            4'd14:   word = {sstat_sys[95:80], sstat_sys[79:64], sstat_sys[63:48], sstat_sys[47:32]}; // bad_sync | shorts | truncs | drops
+            4'd15:   word = {sent_words[29:0], 2'd0, sstat_sys[127:112], sstat_sys[111:96]};         // sent words | fifo_hi | bad_hdr
             default: word = 64'd0;
         endcase
     end
 
-    assign tx_valid = sending;
-    assign tx_data  = word;
-    assign tx_be    = {(DW/8){1'b1}};
-    assign tx_last  = (widx == 4'd15);
+    // Bulk IN: status records and image records, one 64-bit word per clock.
+    //   - stream off: a status record is one USB packet of 128 bytes (tx_last on its last word);
+    //   - stream on: USB packets of 128 words (1024 bytes), a status record is only inserted
+    //     between two image records (in_rec low, or the head of the FIFO is a tag word) and is
+    //     followed by filler words (PAD_WORD) up to the end of the USB packet, so that it reaches the
+    //     host even when no image data follows;
+    //   - the FIFO is flushed when the stream is switched on or off (command 0x30).
+    localparam [63:0] PAD_WORD = {32'd0, 32'h21444150};    // "PAD!".
+
+    logic        in_rec;          // An image record is being sent (no eop yet).
+    logic        pad_active;      // Filler words up to the end of the USB packet.
+    logic [6:0]  usb_words;       // Words sent in the current USB packet.
+    logic [31:0] sent_words;
+    wire         head_tag   = img_valid & img_data[64];
+    wire         can_status = rec_pend & ~sending & ~pad_active & (~in_rec | head_tag | (~img_valid & ~stream_en));
+    wire         img_ok     = stream_en & img_valid & ~sending & ~pad_active & ~can_status;   // Not on the cycle the status record is granted.
+
+    assign img_flush = flush_req | rst;
+    assign img_pop   = img_ok & tx_ready;
+    assign tx_valid  = sending | pad_active | img_ok;
+    assign tx_data   = sending ? word : (pad_active ? PAD_WORD : img_data[63:0]);
+    assign tx_be     = {(DW/8){1'b1}};
+    assign tx_last   = stream_en ? (usb_words == 7'd127) : (sending & (widx == 4'd15));
 
     always_ff @(posedge clk) begin
         if (rec_req) rec_pend <= 1'b1;
         if (rst) begin
-            sending  <= 1'b0;
-            rec_pend <= 1'b0;
-            widx     <= 4'd0;
-            rec_seq  <= 32'd0;
-        end else if (!sending) begin
-            if (rec_pend) begin
+            sending    <= 1'b0;
+            rec_pend   <= 1'b0;
+            widx       <= 4'd0;
+            rec_seq    <= 32'd0;
+            in_rec     <= 1'b0;
+            pad_active <= 1'b0;
+            usb_words  <= 7'd0;
+            sent_words <= 32'd0;
+        end else begin
+            if (flush_req) begin
+                in_rec    <= 1'b0;
+                usb_words <= 7'd0;
+            end
+            if (can_status) begin
                 sending  <= 1'b1;
                 rec_pend <= 1'b0;
                 widx     <= 4'd0;
             end
-        end else if (tx_ready) begin
-            widx <= widx + 4'd1;
-            if (widx == 4'd15) begin
-                sending <= 1'b0;
-                rec_seq <= rec_seq + 32'd1;
+            if (tx_valid && tx_ready) begin
+                sent_words <= sent_words + 32'd1;
+                usb_words  <= stream_en ? usb_words + 7'd1 : 7'd0;       // Wraps at 128 words = 1024 bytes.
+                if (sending) begin
+                    widx <= widx + 4'd1;
+                    if (widx == 4'd15) begin
+                        sending <= 1'b0;
+                        rec_seq <= rec_seq + 32'd1;
+                        pad_active <= stream_en && (usb_words != 7'd127);    // 127: the last word of the record ends the USB packet.
+                    end
+                end else if (pad_active) begin
+                    if (usb_words == 7'd127) pad_active <= 1'b0;
+                end else begin
+                    if (img_data[64]) in_rec <= ~img_data[65];
+                    else if (img_data[65]) in_rec <= 1'b0;
+                end
             end
         end
     end

@@ -14,7 +14,8 @@ module camera_top #(
     parameter DW        = 64,
     parameter CLK_HZ    = 62_500_000,
     parameter I2C_HZ    = 100_000,
-    parameter WITH_MDRP = 1
+    parameter WITH_MDRP = 1,
+    parameter FIFO_AW   = 9      // Image FIFO: 2**FIFO_AW words of 72 bits (9: 4 KB, 2 block RAMs).
 ) (
     input  logic            clk,
     input  logic            rst,
@@ -64,7 +65,7 @@ module camera_top #(
     assign gnd = 1'b0;
     assign vcc = 1'b1;
 
-    camera_core #(.DW(DW), .CLK_HZ(CLK_HZ), .I2C_HZ(I2C_HZ), .WITH_MDRP(WITH_MDRP)) core (
+    camera_core #(.DW(DW), .CLK_HZ(CLK_HZ), .I2C_HZ(I2C_HZ), .WITH_MDRP(WITH_MDRP), .FIFO_AW(FIFO_AW)) core (
         .clk(clk), .rst(rst), .clk_fast(clk_fast),
         .usb_ready(usb_ready), .usb_u0(usb_u0),
         .tx_valid(tx_valid), .tx_ready(tx_ready), .tx_data(tx_data), .tx_be(tx_be), .tx_last(tx_last),
