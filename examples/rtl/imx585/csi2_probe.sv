@@ -35,7 +35,7 @@ module csi2_probe #(
     //   [127:112] other        other packets.
     //   [191:128] first_beat   {d3, d2, d1, d0} of the first beat of the last burst.
     //   [207:192] last_wc      word count of the last RAW10 packet.
-    //   [223:208] last_beats   beats of the last burst.
+    //   [223:208] last_beats   beats of the last burst (valid stays high until the receiver reset: includes the drain).
     //   [239:224] skew         cycles with some but not all lanes valid.
     //   [255:240] known_a      bursts whose DI at position A is a known type.
     //   [271:256] known_b      same for position B.

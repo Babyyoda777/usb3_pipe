@@ -11,8 +11,10 @@
 //   ACTIVE : reset released, high-speed data flows until LP-11 is stable again.
 //   DRAIN  : LP-11 seen: the termination is removed at once, but the reset stays released for
 //            `drain` cycles so that the words still in the aligner/FIFO pipeline of the hard block
-//            come out (resetting at LP-11 cut about 13 words off every packet). A new LP-00 during
-//            the drain starts the next burst.
+//            come out (measured: resetting at LP-11 cuts about 14 words off every packet and
+//            loses the short packets; the valid flag of the block only falls when the reset
+//            asserts, so the packet length must come from the CSI-2 word count). A new LP-00
+//            during the drain starts the next burst.
 //
 // Run it on a fast clock (200MHz): the receiver has to terminate the line shortly after LP-00
 // (T_D-TERM-EN, about 35ns + 4 UI), so the 2-flop synchronizer + state machine latency matters.

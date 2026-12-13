@@ -58,8 +58,19 @@ Idle lanes: with the sensor in standby its MIPI outputs are tri-stated and the l
 
 Drain: when a lane returns to LP-11 the termination is removed at once, but the receiver reset is
 only asserted `drain` cycles later (default 100 cycles of 200 MHz, `usb3_camera.py drain N`).
-Resetting at LP-11 cut about 13 beats off every 4K line (588 instead of about 602 beats per
-packet on the first hardware run): the hard block still holds the last words of a packet then.
+Measured on hardware (4K RAW10, 720 Mbps/lane, burst beats of a RAW10 line):
+
+| drain | burst beats | FS / FE |
+|---|---|---|
+| 0 | 588 | never counted |
+| 100 | 611 | 30 per second |
+| 200 | 634 | 30 per second |
+
+Resetting at LP-11 cuts about 14 beats (300 ns, the pipeline of the hard block) off every packet
+and removes the short packets (FS, FE) completely. Above that the beat count grows by 22.5 beats per
+100 cycles: `d*ln_hsrxd_vld` does not fall at the end of a packet, it falls when the reset
+asserts. The packet length therefore comes from the word count of the header, never from the valid
+flag (a RAW10 line is 4 + 4800 + 2 bytes plus the sync byte, about 602 beats of 8 bytes).
 
 Deskew is not used (the transmitter sends the calibration sequence only above 1.5 Gbps per lane).
 
@@ -67,8 +78,8 @@ First hardware results (4K RAW10, 720 Mbps/lane): byte clock 45.00 MHz, all four
 FIFO errors, about 65,000 high-speed bursts per second (2160 RAW10 lines with DT 0x2B, word count
 4800, plus about 20 packets per frame with DT 0x37), first beat `2bb8 c0b8 12b8 3cb8` = the 0xB8
 sync byte kept in the low byte of each lane and the header (DI, WC lo, WC hi, ECC) in the high
-bytes. No frame start / frame end packet was counted yet (`other_beat` shows the last non-RAW10
-packet).
+bytes. Per frame: 1 frame start, 20 packets of data type 0x37 (optical black lines), 2160 RAW10
+lines, 1 frame end, at 30.0 frames per second (FS and FE counters).
 
 ## Status
 
