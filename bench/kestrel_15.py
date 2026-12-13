@@ -118,6 +118,19 @@ class Platform(GowinPlatform):
         # EDIT if the Gowin options have another name in your LiteX version.
         self.toolchain.options["use_sspi_as_gpio"] = 1
         self.toolchain.options["use_mspi_as_gpio"] = 1
+        self.extra_sdc = []
+
+    def build(self, *args, **kwargs):
+        # Raw SDC lines (clocks on pins inside black boxes) appended to the generated .sdc.
+        if self.extra_sdc:
+            build_timing_constraints = self.toolchain.build_timing_constraints
+            def build_with_extra_sdc(vns):
+                result = build_timing_constraints(vns)
+                with open(f"{self.toolchain._build_name}.sdc", "a") as f:
+                    f.write("\n" + "\n".join(self.extra_sdc) + "\n")
+                return result
+            self.toolchain.build_timing_constraints = build_with_extra_sdc
+        return GowinPlatform.build(self, *args, **kwargs)
 
 # CRG ----------------------------------------------------------------------------------------------
 
@@ -255,11 +268,19 @@ class USB3SoC(USB3BaseSoC):
                 platform.add_source(os.path.join(CAMERA_DIR, f))
             i2c   = platform.request("cam_i2c")
             dphy  = platform.request("cam_dphy")
-            # Asynchronous by design: the camera logic crosses between sys, the 200MHz oscillator
-            # clock (lane control) and the D-PHY byte clock (created by Gowin on the RX_CLK_O pin of
-            # the hard block) only through the toggle/acknowledge snapshots (cdc_snapshot.sv) and
-            # 2-flop synchronizers. Without it the timing report counts them as ordinary paths.
-            platform.add_false_path_constraints_by_name("sys_clk", "clk200_p", "camera_top/rx_clk")
+            # The D-PHY byte clock comes out of the hard block (RX_CLK_O, up to 93.75MHz): Gowin
+            # names it camera_top/rx_clk but only creates it after the SDC is read, so it is
+            # defined here (100MHz) on the same pin. It is asynchronous to sys and to the 200MHz
+            # oscillator clock (lane control): the camera logic crosses only through the
+            # toggle/acknowledge snapshots (cdc_snapshot.sv) and 2-flop synchronizers, which the
+            # timing report would otherwise count as ordinary paths (20 setup, 432 hold violations).
+            platform.extra_sdc += [
+                "create_clock -name dphy_rx_clk -period 10.0 [get_pins {camera_top/mipi_dphy_inst/RX_CLK_O}]",
+            ] + [
+                f"set_false_path -from [get_clocks {{{a}}}] -to [get_clocks {{{b}}}]"
+                for a in ("dphy_rx_clk", "sys_clk", "clk200_p")
+                for b in ("dphy_rx_clk", "sys_clk", "clk200_p") if a != b
+            ]
             self.specials += Instance("camera_top",
                 p_DW         = len(tx.data),
                 p_CLK_HZ     = int(sys_clk_freq),
