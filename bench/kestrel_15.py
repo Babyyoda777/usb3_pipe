@@ -255,6 +255,11 @@ class USB3SoC(USB3BaseSoC):
                 platform.add_source(os.path.join(CAMERA_DIR, f))
             i2c   = platform.request("cam_i2c")
             dphy  = platform.request("cam_dphy")
+            # Asynchronous by design: the camera logic crosses between sys, the 200MHz oscillator
+            # clock (lane control) and the D-PHY byte clock (created by Gowin on the RX_CLK_O pin of
+            # the hard block) only through the toggle/acknowledge snapshots (cdc_snapshot.sv) and
+            # 2-flop synchronizers. Without it the timing report counts them as ordinary paths.
+            platform.add_false_path_constraints_by_name("sys_clk", "clk200_p", "camera_top/rx_clk")
             self.specials += Instance("camera_top",
                 p_DW         = len(tx.data),
                 p_CLK_HZ     = int(sys_clk_freq),
