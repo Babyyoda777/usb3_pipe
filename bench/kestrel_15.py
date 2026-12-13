@@ -312,6 +312,9 @@ def main():
         if None in (args.cam_scl, args.cam_sda, args.cam_dphy):
             parser.error("--camera needs --cam-scl, --cam-sda and --cam-dphy.")
         platform.add_extension(camera_io(args.cam_scl, args.cam_sda, args.cam_dphy.split(",")))
+        # The camera I2C pair can sit on dual-purpose configuration pins (CPU/SSPI group): release
+        # them as regular IO (PR2017 "dedicated pin" otherwise). EDIT if the option has another name.
+        platform.toolchain.options["use_cpu_as_gpio"] = 1
     platform.toolchain.options["place_option"]        = args.place_option
     platform.toolchain.options["route_option"]        = args.route_option
     platform.toolchain.options["replicate_resources"] = 1
