@@ -25,6 +25,13 @@ Own logic (SystemVerilog or Verilog): ./bench/kestrel_15.py --build --example bu
 and Bulk OUT endpoint streams, see that file for the ports (DW parameter, valid/ready streams, sys
 clock domain).
 
+Camera bring-up (IMX585 on a 4-lane MIPI CSI-2 connector, Gowin hard D-PHY receiver, status and
+commands over the Bulk endpoints): examples/rtl/imx585/, host tool bench/usb3_camera.py:
+./bench/kestrel_15.py --build --example bulk_user --camera --cam-scl <ball> --cam-sda <ball>
+--cam-dphy <ck_p,ck_n,d0_p,d0_n,d1_p,d1_n,d2_p,d2_n,d3_p,d3_n>. The balls are not guessed: the I2C
+pair comes from the carrier schematic, the D-PHY pads are the dedicated MIPI pins of the device
+(GW5AT-15 pin list) wired to the camera connector by the SoM.
+
 Build: ./bench/kestrel_15.py --build [--example <name>]. Shared options: bench/usb3_soc.py.
 The bitstream (.fs) is loaded with openFPGALoader (--load is not usable: it expects a .bit).
 
@@ -76,6 +83,30 @@ _io = [
     ("led", 1, Pins("J12"), IOStandard("LVCMOS33"), Misc("DRIVE=8")), # IO_31A, white LED2.
 ]
 
+# Camera bring-up (IMX585) -------------------------------------------------------------------------
+
+CAMERA_DIR   = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "examples", "rtl", "imx585")
+CAMERA_FILES = ["camera_top.sv", "camera_core.sv", "imx585_ctrl.sv", "i2c_master.sv",
+    "imx585_init_rom.sv", "dphy_lane_ctl.sv", "csi2_probe.sv", "cdc_snapshot.sv", "mdrp_controller.v"]
+CAMERA_DPHY_PADS = ["ck_p", "ck_n", "d0_p", "d0_n", "d1_p", "d1_n", "d2_p", "d2_n", "d3_p", "d3_n"]
+
+def camera_io(scl, sda, dphy):
+    """IO of the camera connector: I2C (external 2.2k pull-ups to 3.3V) and the hard D-PHY pads."""
+    assert len(dphy) == len(CAMERA_DPHY_PADS), \
+        f"--cam-dphy needs {len(CAMERA_DPHY_PADS)} balls: {','.join(CAMERA_DPHY_PADS)}."
+    return [
+        ("cam_i2c", 0,
+            Subsignal("scl", Pins(scl)),
+            Subsignal("sda", Pins(sda)),
+            IOStandard("LVCMOS33"),
+            Misc("PULL_MODE=NONE"),
+            Misc("DRIVE=8"),
+        ),
+        ("cam_dphy", 0,
+            *[Subsignal(name, Pins(ball)) for name, ball in zip(CAMERA_DPHY_PADS, dphy)],
+        ),
+    ]
+
 class Platform(GowinPlatform):
     default_clk_name   = "clk200"
     default_clk_period = 1e9/CLK_FREQ
@@ -102,6 +133,7 @@ class _CRG(LiteXModule):
         clk_pads = platform.request("clk200")
         clk200   = Signal()
         self.specials += Instance("TLVDS_IBUF", i_I=clk_pads.p, i_IB=clk_pads.n, o_O=clk200)
+        self.clk200 = clk200
         platform.add_period_constraint(clk_pads.p, 1e9/CLK_FREQ)
 
         # Power on reset (the GW5A PLLs need a long reset after power-up).
@@ -130,7 +162,7 @@ class USB3SoC(USB3BaseSoC):
     def __init__(self, platform, sys_clk_freq=62.5e6, rx_idle_source="~astat5", with_upar=True,
         with_gtr12_debug=False, with_trace=False, with_analyzer=False, analyzer_group="link",
         analyzer_csv="analyzer.csv", usb3_kwargs={}, user_rtl=None, user_top="user_logic",
-        **kwargs):
+        camera=False, **kwargs):
         # USB3 PIPE/SerDes at 125MHz (Gen 1 32-bit words); with a lower sys_clk_freq, the PIPE runs
         # on the GTR12 TX fabric clock ("tx" clock domain: frequency-locked to the transmitted
         # words, no TX CDC FIFO underflow) and the LTSSM/Core/SoC in sys with 64-bit Link Layer
@@ -211,6 +243,45 @@ class USB3SoC(USB3BaseSoC):
                 i_rx_last    = rx.last,
             )
 
+        # IMX585 / MIPI D-PHY bring-up logic on the Bulk endpoints (examples/rtl/imx585) -----------
+        if camera:
+            assert user_rtl is None, "--camera replaces --user-rtl."
+            assert hasattr(self, "usb3_core") and len(self.usb3_core.endpoints) == 2, \
+                "--camera requires a vendor Bulk example (--example bulk_user)."
+            tx = self.usb3_core.endpoints[0].sink   # To the host (Bulk IN).
+            rx = self.usb3_core.endpoints[1].source # From the host (Bulk OUT).
+            assert len(tx.data) == 64, "camera_core needs 64-bit Bulk streams."
+            for f in CAMERA_FILES:
+                platform.add_source(os.path.join(CAMERA_DIR, f))
+            i2c   = platform.request("cam_i2c")
+            dphy  = platform.request("cam_dphy")
+            self.specials += Instance("camera_top",
+                p_DW         = len(tx.data),
+                p_CLK_HZ     = int(sys_clk_freq),
+                i_clk        = ClockSignal("sys"),
+                i_rst        = ResetSignal("sys"),
+                i_clk_fast   = self.crg.clk200,
+                i_usb_ready  = self.usb3_phy.ready,
+                i_usb_u0     = self.usb3_phy.u0,
+                o_tx_valid   = tx.valid,
+                i_tx_ready   = tx.ready,
+                o_tx_data    = tx.data,
+                o_tx_be      = tx.be,
+                o_tx_last    = tx.last,
+                i_rx_valid   = rx.valid,
+                o_rx_ready   = rx.ready,
+                i_rx_data    = rx.data,
+                i_rx_be      = rx.be,
+                i_rx_last    = rx.last,
+                io_i2c_scl   = i2c.scl,
+                io_i2c_sda   = i2c.sda,
+                io_ck_p      = dphy.ck_p, io_ck_n = dphy.ck_n,
+                io_d0_p      = dphy.d0_p, io_d0_n = dphy.d0_n,
+                io_d1_p      = dphy.d1_p, io_d1_n = dphy.d1_n,
+                io_d2_p      = dphy.d2_p, io_d2_n = dphy.d2_n,
+                io_d3_p      = dphy.d3_p, io_d3_n = dphy.d3_n,
+            )
+
         # Analyzer ---------------------------------------------------------------------------------
         if with_analyzer:
             self.analyzer = usb3_analyzer(self, analyzer_group, analyzer_csv)
@@ -225,6 +296,10 @@ def main():
     parser.add_argument("--with-gtr12-debug", action="store_true", help="GTR12/PIPE bring-up debug (UPAR CSRs).")
     parser.add_argument("--user-rtl",       default=None, help="Verilog/SystemVerilog file with your logic (--example bulk_user), see examples/rtl/user_logic.sv.")
     parser.add_argument("--user-top",       default="user_logic", help="Module name of the user logic (default: user_logic).")
+    parser.add_argument("--camera",         action="store_true", help="IMX585 / hard MIPI D-PHY bring-up logic (--example bulk_user), see examples/rtl/imx585/ and bench/usb3_camera.py.")
+    parser.add_argument("--cam-scl",        default=None, help="Ball of the camera I2C SCL (--camera).")
+    parser.add_argument("--cam-sda",        default=None, help="Ball of the camera I2C SDA (--camera).")
+    parser.add_argument("--cam-dphy",       default=None, help="Comma separated balls of the D-PHY pads in the order ck_p,ck_n,d0_p,d0_n,d1_p,d1_n,d2_p,d2_n,d3_p,d3_n (--camera).")
     parser.add_argument("--place-option",   default=2, type=int, help="Gowin place algorithm.", choices=[0, 1, 2, 3, 4])
     parser.add_argument("--route-option",   default=1, type=int, help="Gowin route algorithm.", choices=[0, 1, 2])
     usb3_soc_args(parser, output_dir="build/kestrel_15")
@@ -233,12 +308,16 @@ def main():
     args = parser.parse_args()
 
     platform = Platform(toolchain="gowin")
+    if args.camera:
+        if None in (args.cam_scl, args.cam_sda, args.cam_dphy):
+            parser.error("--camera needs --cam-scl, --cam-sda and --cam-dphy.")
+        platform.add_extension(camera_io(args.cam_scl, args.cam_sda, args.cam_dphy.split(",")))
     platform.toolchain.options["place_option"]        = args.place_option
     platform.toolchain.options["route_option"]        = args.route_option
     platform.toolchain.options["replicate_resources"] = 1
     # GowinSynthesis parses every file as Verilog-2001 unless told otherwise: SystemVerilog user
     # files (logic, always_ff...) need the SystemVerilog standard (applies to all the sources).
-    if args.user_rtl is not None and args.user_rtl.lower().endswith((".sv", ".svh")):
+    if args.camera or (args.user_rtl is not None and args.user_rtl.lower().endswith((".sv", ".svh"))):
         platform.toolchain.options["verilog_std"] = "sysv2017"
     soc = USB3SoC(platform,
         sys_clk_freq     = args.sys_clk_freq,
@@ -246,6 +325,7 @@ def main():
         with_gtr12_debug = args.with_gtr12_debug,
         user_rtl         = args.user_rtl,
         user_top         = args.user_top,
+        camera           = args.camera,
         **usb3_soc_argdict(args))
     usb3_soc_build(parser, args, soc)
 

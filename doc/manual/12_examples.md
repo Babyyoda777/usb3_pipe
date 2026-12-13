@@ -18,6 +18,7 @@ All examples live in `usb3_core/examples.py` and every board target builds them 
 | `cdc_uartbone` | CDC-ACM serial port carrying the SoC bus | `litex_server --uart` |
 | `bulk_user` | Vendor Bulk endpoints for your own logic (`kestrel_15.py --user-rtl`, `examples/rtl/user_logic.sv`) | `usb3_bench.py`, `usb3_read.py` |
 | `bulk_hello` | Vendor Bulk IN text source, no EP0 handler | `bench/usb3_read.py` |
+| `bulk_user` + `--camera` | Vendor Bulk endpoints carrying the IMX585 / hard MIPI D-PHY bring-up logic (`kestrel_15.py --camera`, `examples/rtl/imx585/`) | `usb3_camera.py` |
 | `cdc_hello` | CDC-ACM serial port printing a counter line | `screen /dev/ttyACM0` |
 | `console` | CDC-ACM LiteX BIOS console | `litex_term /dev/ttyACM0` |
 | `uvc` | UVC camera, test pattern, Bulk | `ffplay`, VLC |
