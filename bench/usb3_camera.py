@@ -16,9 +16,11 @@ records (libusb through pyusb, like usb3_read.py).
   ./bench/usb3_camera.py init                # Write the 4K RAW10 register table (279 writes).
   ./bench/usb3_camera.py on | off            # Stream on / standby.
   ./bench/usb3_camera.py watch               # Status once a second (Ctrl-C to stop).
-  ./bench/usb3_camera.py bringup             # init, stream on, 5 seconds of status.
+  ./bench/usb3_camera.py bringup [--fps 5]   # stand-by, init, (frame rate), stream on, 5 seconds of status.
   ./bench/usb3_camera.py mdrp-read 0x5f      # D-PHY register (mDRP), see Gowin UG296 table 6-2.
   ./bench/usb3_camera.py settle 20 | drain 100   # Lane timing, 200MHz cycles (reset after LP-00 / after LP-11).
+  ./bench/usb3_camera.py fps 10              # Frame rate (HMAX, the line period), 4K RAW10 at 720 Mbps/lane: 30 at most.
+  ./bench/usb3_camera.py stream 1 | 0        # Image stream on Bulk IN (usb3_camera_capture.py does it itself).
   ./bench/usb3_camera.py decode record.hex   # Decode a saved record (16 hex words, one per line).
   ./bench/usb3_camera.py selftest            # Record decoder check, no hardware.
 """
@@ -29,7 +31,7 @@ import struct
 import argparse
 
 OP_I2C_WR, OP_I2C_RD, OP_INIT, OP_ON, OP_OFF = 0x01, 0x02, 0x03, 0x04, 0x05
-OP_CLEAR, OP_SETTLE, OP_MDRP_WR, OP_MDRP_RD, OP_DRAIN, OP_REPORT = 0x10, 0x11, 0x12, 0x13, 0x14, 0x20
+OP_CLEAR, OP_SETTLE, OP_MDRP_WR, OP_MDRP_RD, OP_DRAIN, OP_REPORT, OP_STREAM = 0x10, 0x11, 0x12, 0x13, 0x14, 0x20, 0x30
 
 RECORD_BYTES = 128
 LP_NAMES     = {0b11: "LP-11", 0b01: "LP-01", 0b00: "LP-00", 0b10: "LP-10"}
@@ -105,6 +107,17 @@ def decode(raw, sys_clk=62.5e6):
     # First beat, lane 0..3: {high byte, low byte} of each 16-bit word.
     r["first_words"] = [r["first_beat"] >> (16*i) & 0xffff for i in range(4)]
 
+    r["stream_rx"]   = bool(w[1] >> 63 & 1)
+    r["stream_en"]   = bool(w[1] >> 62 & 1)
+    r["img_records"] = w[13] & 0xffffffff
+    r["img_words"]   = w[13] >> 32
+    r["img_dropped"] = w[14] & 0xffff           # Packets dropped at their start (FIFO nearly full).
+    r["img_cut"]     = w[14] >> 16 & 0xffff     # Packets cut in the middle (FIFO full).
+    r["img_short"]   = w[14] >> 32 & 0xffff     # Packets cut by the hardware.
+    r["img_bad_sync"] = w[14] >> 48
+    r["img_bad_hdr"] = w[15] & 0xffff
+    r["img_fifo_hi"] = w[15] >> 16 & 0xffff     # Highest FIFO use (words).
+    r["sent_words"]  = w[15] >> 34
     r["other_beat"]  = w[12]
     r["other_words"] = [w[12] >> (16*i) & 0xffff for i in range(4)]
     r["sys_cycles"]  = w[10]
@@ -148,6 +161,10 @@ def show(r, prev=None):
     print(f"  CSI-2: bursts={r['bursts']} FS={r['frame_start']} FE={r['frame_end']} "
           f"RAW10 lines={r['lines']} other={r['other']} last WC={r['last_wc']} "
           f"burst beats={r['last_beats']} skew={r['skew']} drain={r['drain']}{clk}")
+    if r["stream_en"] or r["img_records"]:
+        print(f"  image stream {'on' if r['stream_en'] else 'off'}: {r['img_records']} records, {r['img_words']} words, "
+              f"dropped {r['img_dropped']} cut {r['img_cut']} hw-cut {r['img_short']} bad sync/header {r['img_bad_sync']}/{r['img_bad_hdr']}, "
+              f"FIFO high-water {r['img_fifo_hi']} words, sent {r['sent_words']} words")
     h = header(r["first_words"])
     print("  first beat (lane words d0..d3): " + " ".join(f"{x:04x}" for x in r["first_words"])
           + f"  -> DT 0x{h['dt']:02x} VC {h['vc']} WC {h['wc']} ECC 0x{h['ecc']:02x}"
@@ -188,7 +205,8 @@ def selftest():
     probe = (45_000_000 | 1000 << 32 | 1 << 64 | 1 << 80 | 998 << 96 | 0 << 112 | 0x1122334455667788 << 128
              | 4800 << 192 | 600 << 208 | 2 << 224 | 5 << 240 | 1000 << 256 | 1 << 272)
     mask64 = (1 << 64) - 1
-    w = [0x314d4143 | 41 << 32, flags, lanes & mask64, lanes >> 64, 0, 0, 0, 0, 0, 0, 62_500_000, 12 | 4 << 32 | 100 << 40, 0x3cb8_12b8_c0b8_37b8, 0, 0, 0]
+    w = [0x314d4143 | 41 << 32, flags | 1 << 62, lanes & mask64, lanes >> 64, 0, 0, 0, 0, 0, 0, 62_500_000, 12 | 4 << 32 | 100 << 40,
+         0x3cb8_12b8_c0b8_37b8, 2182 | 1_300_000 << 32, 3 | 2 << 16 | 5 << 32 | 7 << 48, 9 | 480 << 16 | 123456 << 34]
     w[4] = 0x00 | 0x44 << 8 | 0x44 << 16 | 0x02 << 32 | 0x44 << 40 | 0x4c << 48
     for i in range(5):
         w[5 + i] = probe >> (64*i) & mask64
@@ -206,6 +224,10 @@ def selftest():
     assert r["last_wc"] == 4800 and r["last_beats"] == 600 and r["skew"] == 2 and r["pos_b"]
     assert r["first_words"] == [0x7788, 0x5566, 0x3344, 0x1122]
     assert r["commands"] == 12 and r["last_op"] == 4 and r["drain"] == 100
+    assert r["stream_en"] and r["img_records"] == 2182 and r["img_words"] == 1_300_000
+    assert (r["img_dropped"], r["img_cut"], r["img_short"], r["img_bad_sync"]) == (3, 2, 5, 7)
+    assert (r["img_bad_hdr"], r["img_fifo_hi"], r["sent_words"]) == (9, 480, 123456)
+    assert command(OP_STREAM, arg=1) == bytes([0x30, 0, 0, 0, 1, 0, 0, 0])
     assert r["mdrp_sticky"] == [0x02, 0x44, 0x4c] and r["fifo_error_ever"]
     assert r["align"]["D2"]["ever_aligned"] and r["align"]["D3"]["ever_aligned"] and r["align"]["D2"]["ever_deskew_err"] and not r["align"]["D3"]["ever_deskew_err"]
     h = header(r["other_words"])
@@ -220,12 +242,28 @@ def selftest():
     show(r, prev)
     print("selftest OK")
 
+def set_fps(cam, fps):
+    """4K RAW10 at 720 Mbps/lane: 74.25MHz line clock, VMAX 2250 lines, HMAX 1100 at 30 fps. A lower frame rate through
+    HMAX (the line period) spaces the lines out: the data rate the USB link has to sustain drops with it. (VMAX would
+    only lengthen the blanking between frames: during readout the lines keep the full rate.) HMAX is two registers:
+    write it in stand-by (before `on`), not while the sensor streams."""
+    hmax = int(round(74_250_000 / (2250 * fps)))
+    if not 1100 <= hmax <= 0xffff:
+        raise SystemExit(f"{fps} fps: HMAX {hmax} out of range (1100 .. 65535: 30 fps at most, 1 fps at least).")
+    for i in range(2):
+        cam.send(command(OP_I2C_WR, 0x302c + i, hmax >> (8*i) & 0xff))
+        time.sleep(0.02)
+    r = cam.record()
+    mbps = 4806 * 2182 * (74_250_000 / (hmax * 2250)) / 1e6
+    print(f"HMAX {hmax}: {74_250_000/(hmax*2250):.2f} fps, about {mbps:.0f} MB/s on average" + ("  NACK!" if r["last_nack"] else ""))
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("cmd", choices=["status", "read", "write", "init", "on", "off", "clear", "settle", "drain",
+    parser.add_argument("cmd", choices=["status", "read", "write", "init", "on", "off", "clear", "settle", "drain", "fps", "stream",
         "watch", "bringup", "mdrp-read", "mdrp-write", "decode", "selftest"])
     parser.add_argument("args", nargs="*", help="Address / value (decimal or 0x...).")
     parser.add_argument("--sys-clk", default=62.5e6, type=float, help="sys clock (Hz).")
+    parser.add_argument("--fps", default=None, type=float, help="bringup: frame rate, 30 at most (see `fps`).")
     parser.add_argument("--wait", default=0.5, type=float, help="Seconds to wait after a command (I2C init takes about 0.1s at 100kHz).")
     args = parser.parse_args()
 
@@ -266,13 +304,10 @@ def main():
         do(OP_SETTLE, arg=num[0])
     elif args.cmd == "drain":
         do(OP_DRAIN, arg=num[0])
-    elif args.cmd == "mdrp-read":
-        do(OP_MDRP_RD, num[0])
-        time.sleep(0.01)
-        r = cam.record()
-        print(f"mDRP[0x{num[0]:02x}] = 0x{r['mdrp_rdata']:02x}")
-    elif args.cmd == "mdrp-write":
-        do(OP_MDRP_WR, num[0], num[1])
+    elif args.cmd == "stream":
+        do(OP_STREAM, arg=num[0])
+    elif args.cmd == "fps":
+        set_fps(cam, num[0])
     elif args.cmd == "watch":
         prev = cam.record()
         try:
@@ -292,6 +327,8 @@ def main():
         print("init: " + ("NACK at ROM word %d" % r["init_index"] if r["last_nack"] else "ok"))
         if r["last_nack"]:
             sys.exit(1)
+        if args.fps is not None:
+            set_fps(cam, args.fps)
         do(OP_ON, wait=0.1)
         prev = cam.record()
         for _ in range(5):
