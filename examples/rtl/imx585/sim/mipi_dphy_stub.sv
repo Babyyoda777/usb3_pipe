@@ -1,0 +1,78 @@
+// Lint-only stub of the Gowin MIPI_DPHY primitive: port names, directions and widths from UG296
+// (Arora V Hardened MIPI D-PHY), Table 3-1 and the instantiation of section 3.1.3. It models nothing.
+
+module MIPI_DPHY (
+    // MIPI pads.
+    inout CK_N, CK_P, D0_N, D0_P, D1_N, D1_P, D2_N, D2_P, D3_N, D3_P,
+    // Reset / power.
+    input RESET, RX_DRST_N, TX_DRST_N, PWRON_RX, PWRON_TX, HSRX_STOP, WALIGN_DVLD,
+    // Clocks.
+    input CK0, CK90, CK180, CK270,
+    output RX_CLK_O, TX_CLK_O,
+    input RX_CLK_1X, TX_CLK_1X,
+    // HSRX.
+    output [15:0] D0LN_HSRXD, D1LN_HSRXD, D2LN_HSRXD, D3LN_HSRXD,
+    output D0LN_HSRXD_VLD, D1LN_HSRXD_VLD, D2LN_HSRXD_VLD, D3LN_HSRXD_VLD,
+    input HSRX_EN_CK, HSRX_EN_D0, HSRX_EN_D1, HSRX_EN_D2, HSRX_EN_D3,
+    input HSRX_ODTEN_CK, HSRX_ODTEN_D0, HSRX_ODTEN_D1, HSRX_ODTEN_D2, HSRX_ODTEN_D3,
+    input D0LN_HSRX_DREN, D1LN_HSRX_DREN, D2LN_HSRX_DREN, D3LN_HSRX_DREN,
+    // Deskew.
+    input HSRX_DLYDIR_LANE0, HSRX_DLYDIR_LANE1, HSRX_DLYDIR_LANE2, HSRX_DLYDIR_LANE3, HSRX_DLYDIR_LANECK,
+    input HSRX_DLYLDN_LANE0, HSRX_DLYLDN_LANE1, HSRX_DLYLDN_LANE2, HSRX_DLYLDN_LANE3, HSRX_DLYLDN_LANECK,
+    input HSRX_DLYMV_LANE0, HSRX_DLYMV_LANE1, HSRX_DLYMV_LANE2, HSRX_DLYMV_LANE3, HSRX_DLYMV_LANECK,
+    output D0LN_DESKEW_DONE, D1LN_DESKEW_DONE, D2LN_DESKEW_DONE, D3LN_DESKEW_DONE,
+    output D0LN_DESKEW_ERROR, D1LN_DESKEW_ERROR, D2LN_DESKEW_ERROR, D3LN_DESKEW_ERROR,
+    input D0LN_DESKEW_REQ, D1LN_DESKEW_REQ, D2LN_DESKEW_REQ, D3LN_DESKEW_REQ,
+    // HSTX.
+    input [15:0] CKLN_HSTXD, D0LN_HSTXD, D1LN_HSTXD, D2LN_HSTXD, D3LN_HSTXD,
+    input HSTXD_VLD,
+    input HSTXEN_LNCK, HSTXEN_LN0, HSTXEN_LN1, HSTXEN_LN2, HSTXEN_LN3,
+    input TXDPEN_LN0, TXDPEN_LN1, TXDPEN_LN2, TXDPEN_LN3, TXDPEN_LNCK,
+    input TXHCLK_EN,
+    // LPRX.
+    output DI_LPRX0_N, DI_LPRX0_P, DI_LPRX1_N, DI_LPRX1_P, DI_LPRX2_N, DI_LPRX2_P,
+    output DI_LPRX3_N, DI_LPRX3_P, DI_LPRXCK_N, DI_LPRXCK_P,
+    input LPRX_EN_CK, LPRX_EN_D0, LPRX_EN_D1, LPRX_EN_D2, LPRX_EN_D3,
+    // LPTX.
+    input DO_LPTX0_N, DO_LPTX0_P, DO_LPTX1_N, DO_LPTX1_P, DO_LPTX2_N, DO_LPTX2_P,
+    input DO_LPTX3_N, DO_LPTX3_P, DO_LPTXCK_N, DO_LPTXCK_P,
+    input LPTXEN_LNCK, LPTXEN_LN0, LPTXEN_LN1, LPTXEN_LN2, LPTXEN_LN3,
+    // ALP.
+    output ALPEDO_LANE0, ALPEDO_LANE1, ALPEDO_LANE2, ALPEDO_LANE3, ALPEDO_LANECK,
+    input ALP_EDEN_LANE0, ALP_EDEN_LANE1, ALP_EDEN_LANE2, ALP_EDEN_LANE3, ALP_EDEN_LANECK,
+    input ALPEN_LN0, ALPEN_LN1, ALPEN_LN2, ALPEN_LN3, ALPEN_LNCK,
+    // mDRP.
+    output [7:0] MRDATA,
+    input MA_INC, MCLK,
+    input [1:0] MOPCODE,
+    input [7:0] MWDATA
+);
+
+    parameter TX_PLLCLK = "NONE";
+    parameter RX_ALIGN_BYTE = 8'b10111000;
+    parameter RX_HS_8BIT_MODE = 1'b0;
+    parameter RX_LANE_ALIGN_EN = 1'b0;
+    parameter HSRX_EN = 1'b1;
+    parameter HSRX_LANESEL = 4'b1111;
+    parameter HSRX_LANESEL_CK = 1'b1;
+    parameter LPTX_EN_LN0 = 1'b1, LPTX_EN_LN1 = 1'b1, LPTX_EN_LN2 = 1'b1, LPTX_EN_LN3 = 1'b1, LPTX_EN_LNCK = 1'b1;
+    parameter RX_ONE_BYTE0_MATCH = 1'b0;
+    parameter EQ_CS_LANE0 = 3'b100, EQ_CS_LANE1 = 3'b100, EQ_CS_LANE2 = 3'b100, EQ_CS_LANE3 = 3'b100, EQ_CS_LANECK = 3'b100;
+    parameter EQ_RS_LANE0 = 3'b100, EQ_RS_LANE1 = 3'b100, EQ_RS_LANE2 = 3'b100, EQ_RS_LANE3 = 3'b100, EQ_RS_LANECK = 3'b100;
+    parameter HSRX_EQ_EN_LANE0 = 1'b1, HSRX_EQ_EN_LANE1 = 1'b1, HSRX_EQ_EN_LANE2 = 1'b1, HSRX_EQ_EN_LANE3 = 1'b1, HSRX_EQ_EN_LANECK = 1'b1;
+    parameter HSRX_ODT_EN = 1'b1;
+
+    assign RX_CLK_O = 1'b0;
+    assign TX_CLK_O = 1'b0;
+    assign D0LN_HSRXD = '0; assign D1LN_HSRXD = '0; assign D2LN_HSRXD = '0; assign D3LN_HSRXD = '0;
+    assign D0LN_HSRXD_VLD = 1'b0; assign D1LN_HSRXD_VLD = 1'b0; assign D2LN_HSRXD_VLD = 1'b0; assign D3LN_HSRXD_VLD = 1'b0;
+    assign DI_LPRX0_N = 1'b1; assign DI_LPRX0_P = 1'b1; assign DI_LPRX1_N = 1'b1; assign DI_LPRX1_P = 1'b1;
+    assign DI_LPRX2_N = 1'b1; assign DI_LPRX2_P = 1'b1; assign DI_LPRX3_N = 1'b1; assign DI_LPRX3_P = 1'b1;
+    assign DI_LPRXCK_N = 1'b1; assign DI_LPRXCK_P = 1'b1;
+    assign MRDATA = 8'd0;
+    assign ALPEDO_LANE0 = 1'b0; assign ALPEDO_LANE1 = 1'b0; assign ALPEDO_LANE2 = 1'b0;
+    assign ALPEDO_LANE3 = 1'b0; assign ALPEDO_LANECK = 1'b0;
+    assign D0LN_DESKEW_DONE = 1'b0; assign D1LN_DESKEW_DONE = 1'b0; assign D2LN_DESKEW_DONE = 1'b0; assign D3LN_DESKEW_DONE = 1'b0;
+    assign D0LN_DESKEW_ERROR = 1'b0; assign D1LN_DESKEW_ERROR = 1'b0; assign D2LN_DESKEW_ERROR = 1'b0; assign D3LN_DESKEW_ERROR = 1'b0;
+
+endmodule
