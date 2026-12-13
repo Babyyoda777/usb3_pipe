@@ -6,6 +6,7 @@
 //     0x01 I2C write (addr, data)      0x02 I2C read (addr)      0x03 sensor init (ROM)
 //     0x04 stream on                   0x05 stream off
 //     0x10 clear the receive counters  0x11 lane settle time = arg16[7:0] (200MHz cycles)
+//     0x14 lane drain time = arg16[7:0] (200MHz cycles the receiver reset stays released after LP-11)
 //     0x12 mDRP write (addr[7:0], data) 0x13 mDRP read (addr[7:0])
 //     0x20 send a status record
 //   Bulk IN: a 128-byte status record (16 words, one USB packet) per 0x20 command:
@@ -15,10 +16,12 @@
 //         [15:8] last I2C read data, [23:16] last mDRP read data, [39:24] I2C NACK count,
 //         [49:40] init ROM index, [57:50] lane settle
 //     w2,w3  lanes {ck, d3, d2, d1, d0}: 19 bits each = {bursts[15:0], active, lp_p, lp_n}
-//     w4  mDRP status registers 0x5e [7:0], 0x5f [15:8], 0x60 [23:16]
+//     w4  mDRP status registers 0x5e [7:0], 0x5f [15:8], 0x60 [23:16] (last poll),
+//         the same OR-ed since the last clear [55:32] (sticky: aligned at least once, errors)
 //     w5..w9 CSI-2 probe counters (see csi2_probe.sv, 288 bits)
 //     w10 sys clock cycles since reset (with the probe's rx_cycles gives the byte clock frequency)
-//     w11 commands executed (low 32 bits), last opcode [39:32]
+//     w11 commands executed (low 32 bits), last opcode [39:32], lane drain [47:40]
+//     w12 first beat of the last non-RAW10 packet (csi2_probe other_beat)
 //   The record is not an atomic snapshot (the words are read while the counters run).
 //
 // Clock domains: clk (sys), clk_fast (200MHz: lane control, needs a fast reaction to LP-00),
@@ -71,7 +74,7 @@ module camera_core #(
     // DW must be 64 (the status record is built from 64-bit words).
 
     localparam [7:0] OP_I2C_WR = 8'h01, OP_I2C_RD = 8'h02, OP_INIT = 8'h03, OP_ON = 8'h04, OP_OFF = 8'h05,
-                     OP_CLEAR = 8'h10, OP_SETTLE = 8'h11, OP_MDRP_WR = 8'h12, OP_MDRP_RD = 8'h13,
+                     OP_CLEAR = 8'h10, OP_SETTLE = 8'h11, OP_DRAIN = 8'h14, OP_MDRP_WR = 8'h12, OP_MDRP_RD = 8'h13,
                      OP_REPORT = 8'h20;
 
     // Command intake --------------------------------------------------------------------------------
@@ -119,6 +122,8 @@ module camera_core #(
     wire         m_done;
     logic [7:0]  mdrp_last_rd;
     logic [7:0]  mdrp_st [0:2];
+    logic [7:0]  mdrp_or [0:2];
+    logic        clr_pulse;
     logic        mdrp_st_valid;
     logic        m_host_pend, m_host_wr, m_host_done;
     logic [1:0]  poll_idx;
@@ -156,7 +161,15 @@ module camera_core #(
             mdrp_st[0]    <= 8'd0;
             mdrp_st[1]    <= 8'd0;
             mdrp_st[2]    <= 8'd0;
+            mdrp_or[0]    <= 8'd0;
+            mdrp_or[1]    <= 8'd0;
+            mdrp_or[2]    <= 8'd0;
         end else begin
+            if (clr_pulse) begin
+                mdrp_or[0] <= 8'd0;
+                mdrp_or[1] <= 8'd0;
+                mdrp_or[2] <= 8'd0;
+            end
             if (m_host_req) m_host_pend <= 1'b1;
             if (WITH_MDRP != 0) begin
                 poll_timer <= poll_timer + 16'd1;
@@ -185,6 +198,7 @@ module camera_core #(
                         m_host_done  <= 1'b1;
                     end else begin
                         mdrp_st[poll_idx] <= m_rdata;
+                        mdrp_or[poll_idx] <= (clr_pulse ? 8'd0 : mdrp_or[poll_idx]) | m_rdata;
                         poll_idx          <= (poll_idx == 2'd2) ? 2'd0 : poll_idx + 2'd1;
                         mdrp_st_valid     <= 1'b1;
                     end
@@ -195,16 +209,17 @@ module camera_core #(
 
     // Lane control (clk_fast) -------------------------------------------------------------------------
 
-    logic [7:0]  settle_sys;
-    logic [7:0]  settle_f0, settle_f1;
+    logic [7:0]  settle_sys, drain_sys;
+    logic [7:0]  settle_f0, settle_f1, drain_f0, drain_f1;
     logic [1:0]  rst_f;
-    logic [4:0]  odten, lane_active;
+    logic [4:0]  odten, lane_active, lane_busy;
     logic [4:0]  drst_n;
     logic [1:0]  lane_lp [0:4];
     logic [15:0] lane_bursts [0:4];
 
     always_ff @(posedge clk_fast) begin
         {settle_f1, settle_f0} <= {settle_f0, settle_sys};
+        {drain_f1, drain_f0}   <= {drain_f0, drain_sys};
         rst_f <= {rst_f[0], rst};
     end
 
@@ -212,10 +227,10 @@ module camera_core #(
     generate
         for (i = 0; i < 5; i++) begin : g_lane
             dphy_lane_ctl lane (
-                .clk(clk_fast), .rst(rst_f[1]), .settle(settle_f1),
+                .clk(clk_fast), .rst(rst_f[1]), .settle(settle_f1), .drain(drain_f1),
                 .lp_p(lp_p[i]), .lp_n(lp_n[i]),
                 .hsrx_odten(odten[i]), .rx_drst_n(drst_n[i]),
-                .lp_state(lane_lp[i]), .active(lane_active[i]), .bursts(lane_bursts[i])
+                .lp_state(lane_lp[i]), .active(lane_active[i]), .busy(lane_busy[i]), .bursts(lane_bursts[i])
             );
         end
     endgenerate
@@ -224,10 +239,10 @@ module camera_core #(
 
     // One reset input for the whole receiver: released when every data lane that is in a burst has
     // released its own, held while no data lane is.
-    wire [3:0] dl_active = lane_active[3:0];
+    wire [3:0] dl_active = lane_busy[3:0];
     wire [3:0] dl_drst_n = drst_n[3:0];
     always_ff @(posedge clk_fast)
-        rx_drst_n <= (|dl_active) & (&(dl_drst_n | ~dl_active));
+        rx_drst_n <= (|dl_active) & (&(dl_drst_n | ~dl_active));   // dl_active: lanes not idle.
 
     logic [95:0] lanes_fast;
     always_comb begin
@@ -245,8 +260,8 @@ module camera_core #(
     // Receive side (rx_clk) ---------------------------------------------------------------------------
 
     logic         clr_toggle;
-    wire  [287:0] stat_rx;
-    logic [287:0] stat_sys;
+    wire  [351:0] stat_rx;
+    logic [351:0] stat_sys;
     logic         stat_upd;
     logic [15:0]  alive_cnt;
 
@@ -255,7 +270,7 @@ module camera_core #(
         .clr_toggle(clr_toggle), .stat(stat_rx)
     );
 
-    cdc_snapshot #(.W(288)) cdc_stat (
+    cdc_snapshot #(.W(352)) cdc_stat (
         .src_clk(rx_clk), .src_data(stat_rx),
         .dst_clk(clk), .dst_data(stat_sys), .dst_update(stat_upd)
     );
@@ -274,6 +289,7 @@ module camera_core #(
         i2c_cmd_valid <= 1'b0;
         m_host_req    <= 1'b0;
         rec_req       <= 1'b0;
+        clr_pulse     <= 1'b0;
         sys_cycles    <= sys_cycles + 64'd1;
 
         if (rst) begin
@@ -282,6 +298,7 @@ module camera_core #(
             last_op      <= 8'd0;
             clr_toggle   <= 1'b0;
             settle_sys   <= 8'd20;
+            drain_sys    <= 8'd100;
             last_nack    <= 1'b0;
             last_i2c_rd  <= 8'd0;
             sys_cycles   <= 64'd0;
@@ -294,8 +311,9 @@ module camera_core #(
                         last_op   <= rx_data[7:0];
                         case (rx_data[7:0])
                             OP_I2C_WR, OP_I2C_RD, OP_INIT, OP_ON, OP_OFF: cstate <= C_I2C;
-                            OP_CLEAR:  begin clr_toggle <= ~clr_toggle; cstate <= C_IDLE; end
+                            OP_CLEAR:  begin clr_toggle <= ~clr_toggle; clr_pulse <= 1'b1; cstate <= C_IDLE; end
                             OP_SETTLE: begin settle_sys <= rx_data[39:32]; cstate <= C_IDLE; end
+                            OP_DRAIN:  begin drain_sys  <= rx_data[39:32]; cstate <= C_IDLE; end
                             OP_MDRP_WR, OP_MDRP_RD: cstate <= C_MDRP;
                             OP_REPORT: cstate <= C_REPORT;
                             default:   cstate <= C_IDLE;
@@ -368,14 +386,15 @@ module camera_core #(
             4'd1:    word = w1;
             4'd2:    word = lanes_sys[63:0];
             4'd3:    word = {32'd0, lanes_sys[95:64]};
-            4'd4:    word = {40'd0, mdrp_st[2], mdrp_st[1], mdrp_st[0]};
+            4'd4:    word = {8'd0, mdrp_or[2], mdrp_or[1], mdrp_or[0], 8'd0, mdrp_st[2], mdrp_st[1], mdrp_st[0]};
             4'd5:    word = stat_sys[63:0];
             4'd6:    word = stat_sys[127:64];
             4'd7:    word = stat_sys[191:128];
             4'd8:    word = stat_sys[255:192];
             4'd9:    word = {32'd0, stat_sys[287:256]};
             4'd10:   word = sys_cycles;
-            4'd11:   word = {24'd0, last_op, cmd_count};
+            4'd11:   word = {16'd0, drain_sys, last_op, cmd_count};
+            4'd12:   word = stat_sys[351:288];
             default: word = 64'd0;
         endcase
     end

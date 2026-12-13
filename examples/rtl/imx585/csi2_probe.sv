@@ -4,16 +4,17 @@
 // lanes valid) it looks at the first 64-bit beat, decodes the CSI-2 packet header and counts packet
 // types: frame start (0x00), frame end (0x01), RAW10 long packets (0x2B), others.
 //
-// The first byte of every lane may be the 0xB8 sync byte (the hard aligner might or might not drop
-// it), so the data identifier is looked for at two positions (A: d0[7:0], B: d0[15:8]) and, for
-// each burst, position A is used unless only B holds a known type. The raw first beat of the last
-// burst is kept so that the byte order can be checked by hand.
+// The hard aligner may leave the 0xB8 sync byte as the first byte of every lane (it does on the
+// GW5AT-15: the first beat is {DI, 0xB8}, {WC lo, 0xB8}, {WC hi, 0xB8}, {ECC, 0xB8}). When all four
+// lanes carry 0xB8 in the low byte, the packet header is in the high bytes (position B), otherwise
+// in the low bytes (position A). The raw first beat of the last burst, and of the last packet that
+// is not RAW10, are kept so that the byte order can be checked by hand.
 //
 // Output `stat` is a packed snapshot of the counters (see the field list below); sys reads it
 // through cdc_snapshot.
 
 module csi2_probe #(
-    parameter STAT_W = 288
+    parameter STAT_W = 352
 ) (
     input  logic        rx_clk,
 
@@ -40,6 +41,7 @@ module csi2_probe #(
     //   [271:256] known_b      same for position B.
     //   [272]     sel_b        the last burst was decoded at position B.
     //   [287:273] reserved (0).
+    //   [351:288] other_beat   {d3, d2, d1, d0} of the first beat of the last non-RAW10 packet.
 
     logic [1:0]  clr_s = 2'b00;
     logic        clr_q = 1'b0;
@@ -47,7 +49,7 @@ module csi2_probe #(
 
     logic [31:0] rx_cycles = '0, bursts = '0;
     logic [15:0] fs = '0, fe = '0, lines = '0, other = '0;
-    logic [63:0] first_beat = '0;
+    logic [63:0] first_beat = '0, other_beat = '0;
     logic [15:0] last_wc = '0, last_beats = '0, beats = '0, skew = '0, known_a = '0, known_b = '0;
     logic        sel_b = 1'b0;
     logic        prev_all = 1'b0;
@@ -63,7 +65,7 @@ module csi2_probe #(
     wire       ok_a = (dt_a == 6'h00) || (dt_a == 6'h01) || (dt_a == 6'h2b);
     wire       ok_b = (dt_b == 6'h00) || (dt_b == 6'h01) || (dt_b == 6'h2b);
 
-    wire        use_b = ~ok_a & ok_b;
+    wire        use_b = (d0[7:0] == 8'hb8) & (d1[7:0] == 8'hb8) & (d2[7:0] == 8'hb8) & (d3[7:0] == 8'hb8);
     wire [5:0]  dt = use_b ? dt_b : dt_a;
     wire [15:0] wc = use_b ? {d2[15:8], d1[15:8]} : {d2[7:0], d1[7:0]};
 
@@ -95,18 +97,21 @@ module csi2_probe #(
                     lines   <= lines + 16'd1;
                     last_wc <= wc;
                 end
-                default: other <= other + 16'd1;
+                default: begin
+                    other      <= other + 16'd1;
+                    other_beat <= {d3, d2, d1, d0};
+                end
             endcase
         end
 
         if (clr) begin
             rx_cycles <= '0; bursts <= '0; fs <= '0; fe <= '0; lines <= '0; other <= '0;
-            first_beat <= '0; last_wc <= '0; last_beats <= '0; skew <= '0; known_a <= '0;
+            first_beat <= '0; other_beat <= '0; last_wc <= '0; last_beats <= '0; skew <= '0; known_a <= '0;
             known_b <= '0; sel_b <= 1'b0;
         end
     end
 
-    assign stat = {15'd0, sel_b, known_b, known_a, skew, last_beats, last_wc, first_beat,
+    assign stat = {other_beat, 15'd0, sel_b, known_b, known_a, skew, last_beats, last_wc, first_beat,
                    other, lines, fe, fs, bursts, rx_cycles};
 
 endmodule

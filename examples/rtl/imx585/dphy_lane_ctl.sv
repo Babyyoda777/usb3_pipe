@@ -9,6 +9,10 @@
 //   SETTLE : termination on, reset asserted for `settle` cycles (the HS-ZERO time, during which
 //            the sensor transmits zeros that must not be received).
 //   ACTIVE : reset released, high-speed data flows until LP-11 is stable again.
+//   DRAIN  : LP-11 seen: the termination is removed at once, but the reset stays released for
+//            `drain` cycles so that the words still in the aligner/FIFO pipeline of the hard block
+//            come out (resetting at LP-11 cut about 13 words off every packet). A new LP-00 during
+//            the drain starts the next burst.
 //
 // Run it on a fast clock (200MHz): the receiver has to terminate the line shortly after LP-00
 // (T_D-TERM-EN, about 35ns + 4 UI), so the 2-flop synchronizer + state machine latency matters.
@@ -18,6 +22,7 @@ module dphy_lane_ctl (
     input  logic        clk,
     input  logic        rst,
     input  logic [7:0]  settle,       // Cycles of reset after LP-00 (about 100ns).
+    input  logic [7:0]  drain,        // Cycles the reset stays released after LP-11.
 
     input  logic        lp_p,
     input  logic        lp_n,
@@ -27,10 +32,11 @@ module dphy_lane_ctl (
 
     output logic [1:0]  lp_state,     // Synchronised {p, n}.
     output logic        active,       // Termination on (SETTLE or ACTIVE).
+    output logic        busy,         // Not idle (SETTLE, ACTIVE or DRAIN): the lane takes part in the reset.
     output logic [15:0] bursts        // Bursts started since reset.
 );
 
-    typedef enum logic [1:0] {S_IDLE, S_SETTLE, S_ACTIVE} state_t;
+    typedef enum logic [1:0] {S_IDLE, S_SETTLE, S_ACTIVE, S_DRAIN} state_t;
 
     state_t     state;
     logic [1:0] s0, s1;
@@ -44,7 +50,8 @@ module dphy_lane_ctl (
     wire       lp11_stable = lp11 && (lp11_cnt >= 3'd3);
 
     assign lp_state = lp;
-    assign active   = (state != S_IDLE);
+    assign active   = (state == S_SETTLE) || (state == S_ACTIVE);
+    assign busy     = (state != S_IDLE);
 
     always_ff @(posedge clk) begin
         {s1, s0} <= {s0, {lp_p, lp_n}};
@@ -89,8 +96,25 @@ module dphy_lane_ctl (
                 S_ACTIVE: begin
                     if (lp11_stable) begin
                         hsrx_odten <= 1'b0;
+                        cnt        <= 8'd0;
+                        state      <= S_DRAIN;
+                    end
+                end
+
+                S_DRAIN: begin
+                    cnt <= cnt + 8'd1;
+                    if (lp11_stable)
+                        armed <= 1'b1;
+                    if (armed && lp00) begin               // Next burst before the drain ended.
+                        armed      <= 1'b0;
+                        hsrx_odten <= 1'b1;
                         rx_drst_n  <= 1'b0;
-                        state      <= S_IDLE;
+                        cnt        <= 8'd0;
+                        bursts     <= bursts + 16'd1;
+                        state      <= S_SETTLE;
+                    end else if (cnt >= drain) begin
+                        rx_drst_n <= 1'b0;
+                        state     <= S_IDLE;
                     end
                 end
 

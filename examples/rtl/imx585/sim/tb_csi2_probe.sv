@@ -13,12 +13,12 @@ module tb_csi2_probe;
     logic [3:0]  vld = 4'b0000;
     logic        clr_toggle = 1'b0;
 
-    wire [287:0] stat;
-    wire [287:0] snap;
+    wire [351:0] stat;
+    wire [351:0] snap;
     wire         snap_upd;
 
     csi2_probe probe (.rx_clk(rx_clk), .d0(d0), .d1(d1), .d2(d2), .d3(d3), .vld(vld), .clr_toggle(clr_toggle), .stat(stat));
-    cdc_snapshot #(.W(288)) cdc (.src_clk(rx_clk), .src_data(stat), .dst_clk(sys_clk), .dst_data(snap), .dst_update(snap_upd));
+    cdc_snapshot #(.W(352)) cdc (.src_clk(rx_clk), .src_data(stat), .dst_clk(sys_clk), .dst_data(snap), .dst_update(snap_upd));
 
     int errors = 0;
 
@@ -68,6 +68,7 @@ module tb_csi2_probe;
     // Variant A: no sync byte in the data, header at [7:0] / [15:8] pairs (time order low byte first).
     task automatic frame_a(input int lines);
         send(8'h00, 16'd1, 0, 0);               // Frame start.
+        send(8'h37, 16'd4800, 0, 0);            // A packet of another type (e.g. optical black lines).
         for (int l = 0; l < lines; l++) send(8'h2b, 16'd4800, 64, 0);
         send(8'h01, 16'd1, 0, 0);               // Frame end.
     endtask
@@ -79,25 +80,26 @@ module tb_csi2_probe;
         send(8'h01, 16'd2, 0, 1);
     endtask
 
-    function automatic logic [31:0] f_cycles(input logic [287:0] s); return s[31:0];    endfunction
-    function automatic logic [31:0] f_bursts(input logic [287:0] s); return s[63:32];   endfunction
-    function automatic logic [15:0] f_fs(input logic [287:0] s);     return s[79:64];   endfunction
-    function automatic logic [15:0] f_fe(input logic [287:0] s);     return s[95:80];   endfunction
-    function automatic logic [15:0] f_lines(input logic [287:0] s);  return s[111:96];  endfunction
-    function automatic logic [15:0] f_other(input logic [287:0] s);  return s[127:112]; endfunction
-    function automatic logic [15:0] f_wc(input logic [287:0] s);     return s[207:192]; endfunction
-    function automatic logic [15:0] f_beats(input logic [287:0] s);  return s[223:208]; endfunction
-    function automatic logic        f_selb(input logic [287:0] s);   return s[272];     endfunction
+    function automatic logic [31:0] f_cycles(input logic [351:0] s); return s[31:0];    endfunction
+    function automatic logic [31:0] f_bursts(input logic [351:0] s); return s[63:32];   endfunction
+    function automatic logic [15:0] f_fs(input logic [351:0] s);     return s[79:64];   endfunction
+    function automatic logic [15:0] f_fe(input logic [351:0] s);     return s[95:80];   endfunction
+    function automatic logic [15:0] f_lines(input logic [351:0] s);  return s[111:96];  endfunction
+    function automatic logic [15:0] f_other(input logic [351:0] s);  return s[127:112]; endfunction
+    function automatic logic [15:0] f_wc(input logic [351:0] s);     return s[207:192]; endfunction
+    function automatic logic [15:0] f_beats(input logic [351:0] s);  return s[223:208]; endfunction
+    function automatic logic        f_selb(input logic [351:0] s);   return s[272];     endfunction
 
     initial begin
         repeat (20) @(posedge rx_clk);
 
         frame_a(3);
         repeat (20) @(posedge sys_clk);
-        check(f_bursts(snap) == 5, $sformatf("A: 5 bursts, got %0d", f_bursts(snap)));
+        check(f_bursts(snap) == 6, $sformatf("A: 6 bursts, got %0d", f_bursts(snap)));
         check(f_fs(snap) == 1 && f_fe(snap) == 1, $sformatf("A: fs=%0d fe=%0d", f_fs(snap), f_fe(snap)));
         check(f_lines(snap) == 3, $sformatf("A: 3 lines, got %0d", f_lines(snap)));
-        check(f_other(snap) == 0, "A: no unknown packets");
+        check(f_other(snap) == 1, $sformatf("A: 1 other packet, got %0d", f_other(snap)));
+        check(snap[351:288] == 64'h0000_0000_0000_c037 || snap[303:288] == 16'hc037 || snap[295:288] == 8'h37, $sformatf("A: other_beat holds DI 0x37: %016x", snap[351:288]));
         check(f_wc(snap) == 16'd4800, $sformatf("A: word count 4800, got %0d", f_wc(snap)));
         check(!f_selb(snap), "A: position A");
         check(f_beats(snap) == 1, $sformatf("A: last burst (FE) is 1 beat, got %0d", f_beats(snap)));

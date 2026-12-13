@@ -183,16 +183,19 @@ module tb_camera_core;
         wait_idle(40_000);
         get_record();
         check(rec[1][2] && !rec[1][3], "init done, no NACK");
+        check(rec[11][47:40] == 8'd100, $sformatf("default drain 100, got %0d", rec[11][47:40]));
         check(sensor.log_n == 279, $sformatf("sensor got %0d writes", sensor.log_n));
         host_cmd(8'h04, 0, 0, 0);
         wait_idle(1_000);
         check(sensor.regs[16'h3000] == 8'h00 && sensor.regs[16'h3002] == 8'h00, "stream on written");
 
-        // 3. Lane settle time.
+        // 3. Lane settle and drain times.
+        host_cmd(8'h14, 0, 0, 16'd40);
         host_cmd(8'h11, 0, 0, 16'd12);
         wait_idle(2);
         get_record();
         check(rec[1][57:50] == 8'd12, $sformatf("settle field: %0d", rec[1][57:50]));
+        check(rec[11][47:40] == 8'd40, $sformatf("drain field: %0d", rec[11][47:40]));
 
         // 4. A frame: clock lane goes to HS and stays, data lanes burst per packet.
         host_cmd(8'h10, 0, 0, 0);                         // Clear the counters.
@@ -238,6 +241,17 @@ module tb_camera_core;
         check(rec[1][7], "mDRP status valid");
         check(rec[4][7:0] == 8'h00 && rec[4][15:8] == 8'h44 && rec[4][23:16] == 8'h40,
             $sformatf("mDRP status regs: %02x %02x %02x", rec[4][7:0], rec[4][15:8], rec[4][23:16]));
+        check(rec[4][39:32] == 8'h00 && rec[4][47:40] == 8'h44 && rec[4][55:48] == 8'h40,
+            $sformatf("sticky mDRP status: %02x %02x %02x", rec[4][39:32], rec[4][47:40], rec[4][55:48]));
+        // Sticky bits survive a change of the polled value and are cleared by the clear command.
+        mregs[8'h5f] = 8'h00; mregs[8'h5e] = 8'h02;
+        wait_idle(4_000);
+        get_record();
+        check(rec[4][15:8] == 8'h00 && rec[4][47:40] == 8'h44 && rec[4][39:32] == 8'h02, $sformatf("sticky: now %02x, OR %02x/%02x", rec[4][15:8], rec[4][47:40], rec[4][39:32]));
+        host_cmd(8'h10, 0, 0, 0);
+        wait_idle(4_000);
+        get_record();
+        check(rec[4][47:40] == 8'h00 && rec[4][39:32] == 8'h02, $sformatf("sticky cleared and re-armed: %02x/%02x", rec[4][47:40], rec[4][39:32]));
 
         // 6. Commands are counted.
         check(rec[11][31:0] > 8, $sformatf("command count %0d", rec[11][31:0]));

@@ -53,20 +53,35 @@ releases it; LP-11 again removes the termination. It runs on the 200 MHz oscilla
 the receiver has to terminate quickly after LP-00. Load the bitstream **before** starting the
 stream (a lane that is already in HS never shows LP-11, so it is never armed).
 
+Idle lanes: with the sensor in standby its MIPI outputs are tri-stated and the lane receivers read
+`LP-00` (not `LP-11`); `LP-11` appears when the stream is on, between packets.
+
+Drain: when a lane returns to LP-11 the termination is removed at once, but the receiver reset is
+only asserted `drain` cycles later (default 100 cycles of 200 MHz, `usb3_camera.py drain N`).
+Resetting at LP-11 cut about 13 beats off every 4K line (588 instead of about 602 beats per
+packet on the first hardware run): the hard block still holds the last words of a packet then.
+
 Deskew is not used (the transmitter sends the calibration sequence only above 1.5 Gbps per lane).
+
+First hardware results (4K RAW10, 720 Mbps/lane): byte clock 45.00 MHz, all four lanes aligned, no
+FIFO errors, about 65,000 high-speed bursts per second (2160 RAW10 lines with DT 0x2B, word count
+4800, plus about 20 packets per frame with DT 0x37), first beat `2bb8 c0b8 12b8 3cb8` = the 0xB8
+sync byte kept in the low byte of each lane and the header (DI, WC lo, WC hi, ECC) in the high
+bytes. No frame start / frame end packet was counted yet (`other_beat` shows the last non-RAW10
+packet).
 
 ## Status
 
-Verified in simulation only (`sim/run.sh`: I2C and sequencer, lane control, packet probe, mDRP
-transcription, and the whole core with a modelled sensor and D-PHY; each one also fails on
-deliberately broken variants). **Not synthesised and not run on hardware.** Open points for the
-first build:
+Simulated (`sim/run.sh`: I2C and sequencer, lane control, packet probe, mDRP transcription, and the
+whole core with a modelled sensor and D-PHY; each one also fails on deliberately broken variants),
+built with Gowin (81 % logic, primary clocks 8/8) and run on the Kestrel-15 with an IMX585 (results
+above). Open points:
 
 - timing constraints: `rx_clk_o` (up to 93.75 MHz) is a clock from the hard block and needs a
   `create_clock` plus false paths to/from `sys` and the 200 MHz clock (the crossings are
   `cdc_snapshot` and 2-flop synchronizers); the net name is only known after the first synthesis;
 - the `(* syn_romstyle = "logic" *)` attribute of the ROM is a hint (check the synthesis log);
-- the area of the extra logic on a device that is already at 73 % logic and 32/35 BSRAM.
+- no clock resource is left (PRIMARY 8/8, LW 8/8): another PLL or clock domain needs one freed first.
 
 ## Host
 

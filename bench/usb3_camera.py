@@ -18,6 +18,7 @@ records (libusb through pyusb, like usb3_read.py).
   ./bench/usb3_camera.py watch               # Status once a second (Ctrl-C to stop).
   ./bench/usb3_camera.py bringup             # init, stream on, 5 seconds of status.
   ./bench/usb3_camera.py mdrp-read 0x5f      # D-PHY register (mDRP), see Gowin UG296 table 6-2.
+  ./bench/usb3_camera.py settle 20 | drain 100   # Lane timing, 200MHz cycles (reset after LP-00 / after LP-11).
   ./bench/usb3_camera.py decode record.hex   # Decode a saved record (16 hex words, one per line).
   ./bench/usb3_camera.py selftest            # Record decoder check, no hardware.
 """
@@ -28,7 +29,7 @@ import struct
 import argparse
 
 OP_I2C_WR, OP_I2C_RD, OP_INIT, OP_ON, OP_OFF = 0x01, 0x02, 0x03, 0x04, 0x05
-OP_CLEAR, OP_SETTLE, OP_MDRP_WR, OP_MDRP_RD, OP_REPORT = 0x10, 0x11, 0x12, 0x13, 0x20
+OP_CLEAR, OP_SETTLE, OP_MDRP_WR, OP_MDRP_RD, OP_DRAIN, OP_REPORT = 0x10, 0x11, 0x12, 0x13, 0x14, 0x20
 
 RECORD_BYTES = 128
 LP_NAMES     = {0b11: "LP-11", 0b01: "LP-01", 0b00: "LP-00", 0b10: "LP-10"}
@@ -70,14 +71,22 @@ def decode(raw, sys_clk=62.5e6):
 
     st = [w[4] & 0xff, w[4] >> 8 & 0xff, w[4] >> 16 & 0xff]  # mDRP 0x5e, 0x5f, 0x60.
     r["mdrp_status"] = st
+    r["mdrp_sticky"] = [w[4] >> 32 & 0xff, w[4] >> 40 & 0xff, w[4] >> 48 & 0xff]  # OR-ed since the last clear.
     r["rx_fifo_wrfull"]  = bool(st[0] & 1)
     r["rx_fifo_rdempty"] = bool(st[0] >> 1 & 1)
     r["align"] = {}
+    sticky_err = bool(r["mdrp_sticky"][0] & 3)
     for lane in range(4):
         byte  = st[1 + lane//2]
         nib   = byte >> (4*(lane % 2)) & 0xf
+        sbyte = r["mdrp_sticky"][1 + lane//2]
+        snib  = sbyte >> (4*(lane % 2)) & 0xf
         r["align"][f"D{lane}"] = {"wrfull": bool(nib & 1), "rdempty": bool(nib >> 1 & 1),
-                                  "aligned": bool(nib >> 2 & 1), "deskew_err": bool(nib >> 3 & 1)}
+                                  "aligned": bool(nib >> 2 & 1), "deskew_err": bool(nib >> 3 & 1),
+                                  "ever_aligned": bool(snib >> 2 & 1),
+                                  "ever_wrfull": bool(snib & 1), "ever_rdempty": bool(snib >> 1 & 1),
+                                  "ever_deskew_err": bool(snib >> 3 & 1)}
+    r["fifo_error_ever"] = sticky_err
 
     p = (w[9] & 0xffffffff) << 256 | w[8] << 192 | w[7] << 128 | w[6] << 64 | w[5]
     r["rx_cycles"]   = p        & 0xffffffff
@@ -96,11 +105,21 @@ def decode(raw, sys_clk=62.5e6):
     # First beat, lane 0..3: {high byte, low byte} of each 16-bit word.
     r["first_words"] = [r["first_beat"] >> (16*i) & 0xffff for i in range(4)]
 
+    r["other_beat"]  = w[12]
+    r["other_words"] = [w[12] >> (16*i) & 0xffff for i in range(4)]
     r["sys_cycles"]  = w[10]
     r["commands"]    = w[11] & 0xffffffff
     r["last_op"]     = w[11] >> 32 & 0xff
+    r["drain"]       = w[11] >> 40 & 0xff
     r["sys_clk"]     = sys_clk
     return r
+
+def header(words):
+    """Packet header of a first beat (words = lane 0..3 16-bit words). The hard aligner leaves the 0xB8
+    sync byte in the low byte of every lane: the header is then in the high bytes."""
+    hi = all(x & 0xff == 0xb8 for x in words)
+    b  = [(x >> 8 if hi else x) & 0xff for x in words]
+    return {"di": b[0], "dt": b[0] & 0x3f, "vc": b[0] >> 6, "wc": b[2] << 8 | b[1], "ecc": b[3], "sync_kept": hi}
 
 def rx_clk_mhz(prev, cur):
     """Byte clock estimate from two records (valid if the clock ran the whole interval)."""
@@ -116,20 +135,27 @@ def show(r, prev=None):
           f"nacks={r['nack_count']} read=0x{r['i2c_rdata']:02x}  settle={r['settle']}")
     print("  lanes: " + "  ".join(
         f"{n}:{v['lp']}{'*' if v['active'] else ' '}#{v['bursts']}" for n, v in r["lanes"].items())
-        + "   (* = terminated/active, # = bursts)")
+        + "   (* = terminated, # = bursts mod 65536)")
     if r["mdrp_status_valid"]:
-        al = "  ".join(f"{n}:{'aligned' if v['aligned'] else 'no-sync'}"
-                       f"{' FIFO-FULL' if v['wrfull'] else ''}{' FIFO-EMPTY' if v['rdempty'] else ''}"
-                       f"{' DESKEW-ERR' if v['deskew_err'] else ''}" for n, v in r["align"].items())
-        print(f"  D-PHY (mDRP 0x5e/0x5f/0x60 = {r['mdrp_status'][0]:02x} {r['mdrp_status'][1]:02x} "
-              f"{r['mdrp_status'][2]:02x}): {al}")
+        al = "  ".join(f"{n}:{'aligned' if v['ever_aligned'] else 'NEVER-ALIGNED'}"
+                       f"{' FIFO-FULL' if v['ever_wrfull'] else ''}{' FIFO-EMPTY' if v['ever_rdempty'] else ''}"
+                       f"{' DESKEW-ERR' if v['ever_deskew_err'] else ''}" for n, v in r["align"].items())
+        print(f"  D-PHY (mDRP 0x5e/0x5f/0x60, last {r['mdrp_status'][0]:02x} {r['mdrp_status'][1]:02x} "
+              f"{r['mdrp_status'][2]:02x}, since clear {r['mdrp_sticky'][0]:02x} {r['mdrp_sticky'][1]:02x} "
+              f"{r['mdrp_sticky'][2]:02x}): {al}")
     f = None if prev is None else rx_clk_mhz(prev, r)
     clk = "" if f is None else f"  byte clock ~{f:.2f} MHz (lane rate ~{16*f:.0f} Mbps)"
     print(f"  CSI-2: bursts={r['bursts']} FS={r['frame_start']} FE={r['frame_end']} "
           f"RAW10 lines={r['lines']} other={r['other']} last WC={r['last_wc']} "
-          f"burst beats={r['last_beats']} skew={r['skew']}{clk}")
+          f"burst beats={r['last_beats']} skew={r['skew']} drain={r['drain']}{clk}")
+    h = header(r["first_words"])
     print("  first beat (lane words d0..d3): " + " ".join(f"{x:04x}" for x in r["first_words"])
-          + f"  [DI position {'B (high byte)' if r['pos_b'] else 'A (low byte)'}]")
+          + f"  -> DT 0x{h['dt']:02x} VC {h['vc']} WC {h['wc']} ECC 0x{h['ecc']:02x}"
+          + ("  (0xB8 sync byte kept in the low bytes)" if h["sync_kept"] else ""))
+    if r["other"] or r["other_beat"]:
+        o = header(r["other_words"])
+        print("  last non-RAW10 packet:          " + " ".join(f"{x:04x}" for x in r["other_words"])
+              + f"  -> DT 0x{o['dt']:02x} VC {o['vc']} WC {o['wc']}")
 
 # Device access ------------------------------------------------------------------------------------
 
@@ -162,8 +188,8 @@ def selftest():
     probe = (45_000_000 | 1000 << 32 | 1 << 64 | 1 << 80 | 998 << 96 | 0 << 112 | 0x1122334455667788 << 128
              | 4800 << 192 | 600 << 208 | 2 << 224 | 5 << 240 | 1000 << 256 | 1 << 272)
     mask64 = (1 << 64) - 1
-    w = [0x314d4143 | 41 << 32, flags, lanes & mask64, lanes >> 64, 0x44_44_00 << 0 | 0, 0, 0, 0, 0, 0, 62_500_000, 12 | 4 << 32, 0, 0, 0, 0]
-    w[4] = 0x00 | 0x44 << 8 | 0x44 << 16
+    w = [0x314d4143 | 41 << 32, flags, lanes & mask64, lanes >> 64, 0, 0, 0, 0, 0, 0, 62_500_000, 12 | 4 << 32 | 100 << 40, 0x3cb8_12b8_c0b8_37b8, 0, 0, 0]
+    w[4] = 0x00 | 0x44 << 8 | 0x44 << 16 | 0x02 << 32 | 0x44 << 40 | 0x4c << 48
     for i in range(5):
         w[5 + i] = probe >> (64*i) & mask64
     r = decode(struct.pack("<16Q", *w))
@@ -179,7 +205,13 @@ def selftest():
     assert r["bursts"] == 1000 and r["frame_start"] == 1 and r["frame_end"] == 1 and r["lines"] == 998
     assert r["last_wc"] == 4800 and r["last_beats"] == 600 and r["skew"] == 2 and r["pos_b"]
     assert r["first_words"] == [0x7788, 0x5566, 0x3344, 0x1122]
-    assert r["commands"] == 12 and r["last_op"] == 4
+    assert r["commands"] == 12 and r["last_op"] == 4 and r["drain"] == 100
+    assert r["mdrp_sticky"] == [0x02, 0x44, 0x4c] and r["fifo_error_ever"]
+    assert r["align"]["D2"]["ever_aligned"] and r["align"]["D3"]["ever_aligned"] and r["align"]["D2"]["ever_deskew_err"] and not r["align"]["D3"]["ever_deskew_err"]
+    h = header(r["other_words"])
+    assert h == {"di": 0x37, "dt": 0x37, "vc": 0, "wc": 4800, "ecc": 0x3c, "sync_kept": True}, h
+    h = header([0x2b, 0xc0, 0x12, 0x3c])
+    assert h["dt"] == 0x2b and h["wc"] == 4800 and not h["sync_kept"]
     prev = dict(r, sys_cycles=0, rx_cycles=0)
     assert abs(rx_clk_mhz(prev, r) - 45.0) < 1e-9
     assert command(OP_I2C_RD, 0x3000) == bytes([0x02, 0x00, 0x30, 0, 0, 0, 0, 0])
@@ -190,7 +222,7 @@ def selftest():
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("cmd", choices=["status", "read", "write", "init", "on", "off", "clear", "settle",
+    parser.add_argument("cmd", choices=["status", "read", "write", "init", "on", "off", "clear", "settle", "drain",
         "watch", "bringup", "mdrp-read", "mdrp-write", "decode", "selftest"])
     parser.add_argument("args", nargs="*", help="Address / value (decimal or 0x...).")
     parser.add_argument("--sys-clk", default=62.5e6, type=float, help="sys clock (Hz).")
@@ -232,6 +264,8 @@ def main():
         do(OP_CLEAR)
     elif args.cmd == "settle":
         do(OP_SETTLE, arg=num[0])
+    elif args.cmd == "drain":
+        do(OP_DRAIN, arg=num[0])
     elif args.cmd == "mdrp-read":
         do(OP_MDRP_RD, num[0])
         time.sleep(0.01)
