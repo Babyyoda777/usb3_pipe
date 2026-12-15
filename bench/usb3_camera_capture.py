@@ -16,13 +16,14 @@ packets; RAW10 lines are data type 0x2b, the 20 lines of data type 0x37 are opti
   ./bench/usb3_camera.py bringup                    # sensor streaming, D-PHY running.
   ./bench/usb3_camera_capture.py capture --frames 3 # frame_000.png/.npy ... in the current directory.
   ./bench/usb3_camera_capture.py capture --frames 1 --save-raw stream.bin
-  ./bench/usb3_camera_capture.py live               # Live preview window (needs numpy; tkinter, OpenCV or matplotlib).
+  ./bench/usb3_camera_capture.py live               # Live preview in the browser (needs numpy).
   ./bench/usb3_camera_capture.py parse stream.bin   # Offline: parse a saved stream.
   ./bench/usb3_camera_capture.py develop frame_000.npy --full --bayer BGGR   # Re-render a saved frame.
   ./bench/usb3_camera_capture.py selftest           # Parser and RAW10 unpacking checks, no hardware.
 
 `live` reads the stream in one thread, parses and develops the newest frame in another and shows it
-in a window (tkinter by default, else OpenCV or matplotlib, `--backend file` writes a PNG): the preview
+in a browser page (http://127.0.0.1:8765, standard library only; `--backend tk|cv2|mpl` for a window,
+`--backend file` writes a PNG): the preview
 skips frames when it is slower than the camera, the USB reading never waits for it. Keys: b next Bayer
 order (to find the right one), l lock the white balance and exposure, f full resolution (slow), s save
 the frame (frame_live_000.png/.npy), q quit.
@@ -218,8 +219,8 @@ def demosaic_half(img, bayer="RGGB"):
     rgb = np.stack([r, (g1 + g2)//2, b], axis=-1) >> 2
     return rgb.astype(np.uint8)
 
-def write_png(path, arr):
-    """8-bit grayscale (h, w) or RGB (h, w, 3) numpy array -> PNG."""
+def png_bytes(arr):
+    """8-bit grayscale (h, w) or RGB (h, w, 3) numpy array -> PNG file content."""
     import numpy as np
     h, w = arr.shape[:2]
     ch   = 1 if arr.ndim == 2 else arr.shape[2]
@@ -229,8 +230,12 @@ def write_png(path, arr):
         c = struct.pack(">I", len(data)) + tag + data
         return c + struct.pack(">I", zlib.crc32(tag + data) & 0xffffffff)
     ihdr = struct.pack(">IIBBBBB", w, h, 8, 0 if ch == 1 else 2, 0, 0, 0)
+    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", zlib.compress(raw.tobytes(), 3)) + chunk(b"IEND", b"")
+
+def write_png(path, arr):
+    """8-bit grayscale (h, w) or RGB (h, w, 3) numpy array -> PNG."""
     with open(path, "wb") as f:
-        f.write(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", zlib.compress(raw.tobytes(), 3)) + chunk(b"IEND", b""))
+        f.write(png_bytes(arr))
 
 # Bayer positions of (R, G1, G2, B) in a 2x2 cell: (row, column).
 BAYER = {"RGGB": ((0, 0), (0, 1), (1, 0), (1, 1)), "BGGR": ((1, 1), (0, 1), (1, 0), (0, 0)),
@@ -689,6 +694,105 @@ def ui_mpl(view):
         plt.pause(0.02)
     plt.close(fig)
 
+PAGE = b"""<!doctype html><meta charset=utf-8><title>IMX585 live</title>
+<style>body{margin:0;background:#111;color:#ddd;font:13px monospace}#s{padding:6px}
+img{display:block;margin:0 auto;max-width:100vw;max-height:calc(100vh - 3em)}</style>
+<div id=s>waiting for a frame...</div><img id=i>
+<script>
+const KEYS = "   keys: b Bayer order, l lock white balance/exposure, f full resolution, s save, q quit";
+let n = -1;
+const wait = ms => new Promise(t => setTimeout(t, ms));
+async function loop() {
+  for (;;) {
+    try {
+      const r = await fetch('/frame?after=' + n);
+      if (r.status == 200) {
+        n = +r.headers.get('X-Id');
+        const im = document.getElementById('i'), old = im.src;
+        im.src = URL.createObjectURL(await r.blob());
+        if (old) URL.revokeObjectURL(old);
+        document.getElementById('s').textContent = r.headers.get('X-Stats') + KEYS;
+      } else if (r.status != 204) await wait(500);
+    } catch (e) {
+      document.getElementById('s').textContent = 'connection lost (live view stopped?)';
+      await wait(1000);
+    }
+  }
+}
+loop();
+addEventListener('keydown', e => { if (e.key.length == 1) fetch('/key?k=' + encodeURIComponent(e.key)); });
+</script>
+"""
+
+def ui_http(view, port=8765, open_browser=True, encode=None, on_ready=None):
+    """Serves the live image to a browser on http://127.0.0.1:port (Python standard library only): the page
+    asks for the next image (long poll), the keys of the page go to LiveView.key."""
+    import http.server
+    import threading
+    import urllib.parse
+    import webbrowser
+    encode = encode or png_bytes
+    cache, lock = {"id": -1, "png": b""}, threading.Lock()
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def reply(self, code, body=b"", ctype="text/plain", headers=()):
+            self.send_response(code)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            for k, v in headers:
+                self.send_header(k, v)
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self):
+            url = urllib.parse.urlparse(self.path)
+            q   = urllib.parse.parse_qs(url.query)
+            try:
+                if url.path == "/":
+                    self.reply(200, PAGE, "text/html; charset=utf-8")
+                elif url.path == "/frame":
+                    after, t0 = int(q.get("after", ["-1"])[0]), time.time()
+                    while view.worker.image_id <= after and time.time() - t0 < 5 and not view.stop.is_set():
+                        time.sleep(0.01)
+                    n = view.worker.image_id
+                    rgb = view.worker.image
+                    if rgb is None or n <= after:
+                        self.reply(204)
+                        return
+                    with lock:
+                        if cache["id"] != n:
+                            cache["png"], cache["id"] = encode(rgb), n
+                        png = cache["png"]
+                    self.reply(200, png, "image/png", (("X-Id", str(n)), ("X-Stats", view.title.encode("ascii", "replace").decode())))
+                elif url.path == "/key":
+                    view.key(q.get("k", [""])[0])
+                    self.reply(204)
+                else:
+                    self.reply(404)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    server.daemon_threads = True
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    url = f"http://127.0.0.1:{server.server_port}/"
+    print(f"Open {url} in a browser.")
+    if on_ready:
+        on_ready(server.server_port)
+    if open_browser:
+        webbrowser.open(url)
+    try:
+        while not view.stop.is_set():
+            view.report()
+            time.sleep(0.1)
+    finally:
+        server.shutdown()
+        server.server_close()
+
 def ui_file(view, out):
     """No window: writes <out>_live.png at each new image (open it with any viewer that reloads)."""
     shown = -1
@@ -702,21 +806,8 @@ def ui_file(view, out):
         time.sleep(0.05)
 
 def pick_backend(name):
-    if name != "auto":
-        return name
-    try:
-        import tkinter
-        tkinter.Tk().destroy()
-        return "tk"
-    except Exception:
-        pass
-    for module, backend in (("cv2", "cv2"), ("matplotlib", "mpl")):
-        try:
-            __import__(module)
-            return backend
-        except ImportError:
-            pass
-    return "file"
+    """auto = a browser window (http): only the standard library, works with any Python."""
+    return "http" if name == "auto" else name
 
 def live(args):
     import queue
@@ -728,13 +819,15 @@ def live(args):
     reader  = LiveReader(source, queue=args.queue)
     view    = LiveView(settings, worker, reader, stop)
     backend = pick_backend(args.backend)
-    print(f"Live view ({backend}). {LiveView.HELP}" if backend != "file" else f"Live view: writing {args.out}_live.png (Ctrl-C to stop).")
+    print(f"Live view ({backend}). {LiveView.HELP}" if backend not in ("file", "http") else
+          f"Live view: writing {args.out}_live.png (Ctrl-C to stop)." if backend == "file" else f"Live view ({backend}), Ctrl-C to stop.")
     threads = [threading.Thread(target=reader.run, args=(stop,), daemon=True),
                threading.Thread(target=worker.run, args=(source, stop), daemon=True)]
     for t in threads:
         t.start()
     try:
-        {"tk": ui_tk, "cv2": ui_cv2, "mpl": ui_mpl, "file": lambda v: ui_file(v, args.out)}[backend](view)
+        {"http": lambda v: ui_http(v, args.port, not args.no_browser), "tk": ui_tk, "cv2": ui_cv2, "mpl": ui_mpl,
+         "file": lambda v: ui_file(v, args.out)}[backend](view)
     except KeyboardInterrupt:
         pass
     finally:
@@ -916,6 +1009,35 @@ def selftest():
         print("live pipeline checks OK (parser + develop)")
     else:
         print("live pipeline: parser checks OK (numpy not installed: develop not checked)")
+
+    # 8. Browser backend: page, long-polled image, key forwarding, quit (stub encoder, no numpy needed).
+    import threading, urllib.request
+    class Stub: pass
+    view = Stub()
+    view.worker, view.stop, view.keys, view.title = Stub(), threading.Event(), [], "IMX585 live: 1.0 MB/s"
+    view.worker.image, view.worker.image_id = None, 0
+    view.key, view.report = view.keys.append, lambda: None
+    port = []
+    t = threading.Thread(target=ui_http, args=(view, 0, False, lambda a: b"PNG:" + a, port.append), daemon=True)
+    t.start()
+    for _ in range(100):
+        if port:
+            break
+        time.sleep(0.02)
+    base = f"http://127.0.0.1:{port[0]}"
+    get = lambda path: urllib.request.urlopen(base + path, timeout=10)
+    assert b"fetch('/frame?after='" in get("/").read()
+    def publish():
+        time.sleep(0.2)
+        view.worker.image, view.worker.image_id = b"IMG1", 1
+    threading.Thread(target=publish).start()
+    r = get("/frame?after=0")                                            # Waits for the first image.
+    assert r.status == 200 and r.read() == b"PNG:IMG1" and r.headers["X-Id"] == "1" and "IMX585" in r.headers["X-Stats"]
+    assert get("/key?k=b").status == 204 and get("/key?k=%C3%A9").status == 204 and view.keys == ["b", "\u00e9"], view.keys
+    view.stop.set()
+    t.join(5)
+    assert not t.is_alive()
+    print("browser backend checks OK")
     print("selftest OK")
 
 # Main --------------------------------------------------------------------------------------------
@@ -961,7 +1083,9 @@ def main():
     parser.add_argument("--require-fe", action="store_true", help="Keep only frames that have their frame end packet.")
     parser.add_argument("--queue",    default=8, type=int, help="Queued USB transfers.")
     parser.add_argument("--max-width", default=1280, type=int, help="Widest image shown by live (decimated above, the saved frames are not).")
-    parser.add_argument("--backend",  default="auto", choices=["auto", "tk", "cv2", "mpl", "file"], help="Window of live: tkinter, OpenCV, matplotlib, or PNG file.")
+    parser.add_argument("--backend",  default="auto", choices=["auto", "http", "tk", "cv2", "mpl", "file"], help="Window of live: http (browser, default), tkinter, OpenCV, matplotlib, or PNG file.")
+    parser.add_argument("--port",     default=8765, type=int, help="Port of the http live view (127.0.0.1).")
+    parser.add_argument("--no-browser", action="store_true", help="Do not open the browser (http live view).")
     parser.add_argument("--timeout",  default=20.0, type=float, help="Seconds.")
     args = parser.parse_args()
 

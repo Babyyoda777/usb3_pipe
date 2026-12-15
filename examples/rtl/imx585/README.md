@@ -137,7 +137,8 @@ the most sensitive.
 
 ```
 ./bench/usb3_camera.py bringup --fps 5
-./bench/usb3_camera_capture.py live            # window; --backend tk|cv2|mpl|file, --max-width 1280
+./bench/usb3_camera_capture.py live            # browser page on http://127.0.0.1:8765 (--port, --no-browser)
+# --backend tk|cv2|mpl|file for a window or a PNG file, --max-width 1280
 ```
 
 One thread reads Bulk IN and never waits for the preview; a second one parses, builds frames and
@@ -146,9 +147,11 @@ a backlog of more than 256 chunks of 1 MB is dropped and counted). The terminal 
 second the USB rate, the camera frame rate, the preview rate and the good/bad frames. Keys: `b` next
 Bayer order (the order of the sensor is not verified: press until the colours are right), `l` lock or
 unlock the white balance and exposure (they are computed per frame otherwise and flicker), `f` full
-resolution (slow), `s` save the frame (`frame_live_000.png/.npy`), `q` quit. The window is tkinter, else
-OpenCV, else matplotlib; `--backend file` writes `frame_live.png` for a viewer that reloads. The preview
-is limited by the host: the half-resolution development of a 4K frame takes a fraction of a second in numpy.
+resolution (slow), `s` save the frame (`frame_live_000.png/.npy`), `q` quit; in the browser page the keys
+are typed in the page. The default view is a browser page served by the script (standard library only,
+the page long-polls the newest image as PNG); `--backend tk|cv2|mpl` opens a window instead when the
+module is installed (the OSS CAD Suite Python has none of them), `--backend file` writes `frame_live.png`.
+The preview is limited by the host: the half-resolution development of a 4K frame takes a fraction of a second in numpy.
 
 First image-stream run on hardware (5 fps, 52 MB/s): 43 MB received in 0.82 s, no packet dropped or
 cut by a full FIFO (high-water mark 4 words), but about one packet per frame was cut by the hardware
