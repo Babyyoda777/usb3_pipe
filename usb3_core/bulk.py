@@ -139,8 +139,12 @@ class USB3BulkIN(USB3Endpoint):
                 (snd_len == MAX_PACKET_SIZE)),
         ]
 
-        # DPP jobs (slots of the DPHs pushed, in order).
-        self.jobs = jobs = stream.SyncFIFO([("slot", slots.sbits)], 2*n)
+        # DPP jobs (slots of the DPHs pushed, in order). Dropped on a link reset, with the DPP reader:
+        # the Protocol Layer is reset and drops the DPHs it holds, whose DPPs are then never
+        # requested. Kept, the jobs of these DPHs would offset the next DPPs (each one read from the
+        # slot of an earlier packet) until the next bitstream load.
+        self.jobs = jobs = ResetInserter()(stream.SyncFIFO([("slot", slots.sbits)], 2*n))
+        self.comb += jobs.reset.eq(self.link_reset)
 
         # Send candidate (registered: timings): packet to send, its length/EOB/Sequence Number,
         # evaluated on the previous cycle and discarded for one cycle after a change of the state
@@ -221,12 +225,13 @@ class USB3BulkIN(USB3Endpoint):
                 fc_data.eq(0),
                 erdy_pending.eq(1),
             ),
-            If(ack,
+            # ACK TP for a Sequence Number outside of the packets sent (stale, ex: around a stream
+            # stop and restart): ignored. Taken (a Retry moved the send pointer to it), the
+            # pointers passed the written packets: slots freed while their DPPs were sent.
+            If(ack & (acked <= inflight),
                 # Acknowledged packets: free slots.
-                If(acked <= inflight,
-                    ack_ptr.eq(acked_ptr),
-                    ack_seq.eq(h.tp_seq),
-                ),
+                ack_ptr.eq(acked_ptr),
+                ack_seq.eq(h.tp_seq),
                 If(h.retry,
                     # Retry: resend from the requested packet (re-requested: flow control exited).
                     snd_ptr.eq(acked_ptr),
@@ -284,8 +289,9 @@ class USB3BulkIN(USB3Endpoint):
         ]
 
         # DPP Reader -------------------------------------------------------------------------------
-        self.reader = reader = DPPReader(slots.rd_port, depth=16)
+        self.reader = reader = ResetInserter()(DPPReader(slots.rd_port, depth=16))
         self.comb += [
+            reader.reset.eq(self.link_reset),
             jobs.source.connect(reader.sink, omit={"slot"}),
             reader.sink.adr.eq(slots.adr(jobs.source.slot)),
             reader.sink.length.eq(lengths[jobs.source.slot]),
