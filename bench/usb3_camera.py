@@ -107,6 +107,8 @@ def decode(raw, sys_clk=62.5e6):
     # First beat, lane 0..3: {high byte, low byte} of each 16-bit word.
     r["first_words"] = [r["first_beat"] >> (16*i) & 0xffff for i in range(4)]
 
+    cut = w[3] >> 32 & 0xffffff                # Last packet cut by the hardware.
+    r["cut"] = {"lanes_valid": cut >> 20 & 0xf, "dt": cut >> 14 & 0x3f, "word": cut & 0x3fff}
     r["stream_rx"]   = bool(w[1] >> 63 & 1)
     r["stream_en"]   = bool(w[1] >> 62 & 1)
     r["img_records"] = w[13] & 0xffffffff
@@ -162,6 +164,9 @@ def show(r, prev=None):
           f"RAW10 lines={r['lines']} other={r['other']} last WC={r['last_wc']} "
           f"burst beats={r['last_beats']} skew={r['skew']} drain={r['drain']}{clk}")
     if r["stream_en"] or r["img_records"]:
+        if r["img_short"]:
+            c = r["cut"]
+            print(f"  last packet cut by the hardware: DT 0x{c['dt']:02x} after {c['word']} words, lane valid flags {c['lanes_valid']:04b}")
         print(f"  image stream {'on' if r['stream_en'] else 'off'}: {r['img_records']} records, {r['img_words']} words, "
               f"dropped {r['img_dropped']} cut {r['img_cut']} hw-cut {r['img_short']} bad sync/header {r['img_bad_sync']}/{r['img_bad_hdr']}, "
               f"FIFO high-water {r['img_fifo_hi']} words, sent {r['sent_words']} words")
@@ -205,7 +210,7 @@ def selftest():
     probe = (45_000_000 | 1000 << 32 | 1 << 64 | 1 << 80 | 998 << 96 | 0 << 112 | 0x1122334455667788 << 128
              | 4800 << 192 | 600 << 208 | 2 << 224 | 5 << 240 | 1000 << 256 | 1 << 272)
     mask64 = (1 << 64) - 1
-    w = [0x314d4143 | 41 << 32, flags | 1 << 62, lanes & mask64, lanes >> 64, 0, 0, 0, 0, 0, 0, 62_500_000, 12 | 4 << 32 | 100 << 40,
+    w = [0x314d4143 | 41 << 32, flags | 1 << 62, lanes & mask64, (lanes >> 64) | (0b0110 << 20 | 0x2b << 14 | 300) << 32, 0, 0, 0, 0, 0, 0, 62_500_000, 12 | 4 << 32 | 100 << 40,
          0x3cb8_12b8_c0b8_37b8, 2182 | 1_300_000 << 32, 3 | 2 << 16 | 5 << 32 | 7 << 48, 9 | 480 << 16 | 123456 << 34]
     w[4] = 0x00 | 0x44 << 8 | 0x44 << 16 | 0x02 << 32 | 0x44 << 40 | 0x4c << 48
     for i in range(5):
@@ -224,6 +229,7 @@ def selftest():
     assert r["last_wc"] == 4800 and r["last_beats"] == 600 and r["skew"] == 2 and r["pos_b"]
     assert r["first_words"] == [0x7788, 0x5566, 0x3344, 0x1122]
     assert r["commands"] == 12 and r["last_op"] == 4 and r["drain"] == 100
+    assert r["cut"] == {"lanes_valid": 0b0110, "dt": 0x2b, "word": 300}, r["cut"]
     assert r["stream_en"] and r["img_records"] == 2182 and r["img_words"] == 1_300_000
     assert (r["img_dropped"], r["img_cut"], r["img_short"], r["img_bad_sync"]) == (3, 2, 5, 7)
     assert (r["img_bad_hdr"], r["img_fifo_hi"], r["sent_words"]) == (9, 480, 123456)

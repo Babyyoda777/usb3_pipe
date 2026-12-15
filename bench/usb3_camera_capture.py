@@ -138,7 +138,9 @@ def frames(records, width=3840, height=2160, bits=10):
             continue
         elif dt == DT_RAW10:
             if not r.complete or r.wc != line_bytes or len(r.data) != 4 + r.wc + 2:
-                cur.ok, cur.problem = False, cur.problem or "damaged line"
+                cur.ok = False
+                cur.problem = cur.problem or (f"damaged line {len(cur.lines)}: {len(r.data)} of {r.n} bytes arrived"
+                                              f" (word count {r.wc}, expected {line_bytes})")
             else:
                 cur.lines.append(r.data[4:4 + r.wc])
         elif dt == DT_OB:
@@ -321,6 +323,16 @@ def selftest():
     fl = list(frames(recs, width, height))
     assert not fl[0].ok and fl[-1].ok, [(f.ok, f.problem) for f in fl]
 
+    # 4b. The report names the damaged packets (also one that arrived without any byte).
+    import io, contextlib
+    empty = struct.pack("<Q", 6 << 32 | MAGIC_IMG)                      # Tag announcing 6 bytes, nothing behind it.
+    recs, sts, used, stats = parse(trunc + empty + _record(DT_FS, 9, 0, short=True))
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        report(recs, sts, stats, list(frames(recs, width, height)))
+    text = out.getvalue()
+    assert "incomplete packet #1: DT 0x2b announced 26 bytes" in text and "DT -" in text, text
+
     # 5. Junk before the first tag and between records: resynchronisation on the next tag.
     junk = b"\x11"*24 + frame_stream(7, 0)
     recs, sts, used, stats = parse(junk)
@@ -356,8 +368,14 @@ def report(records, statuses, stats, frame_list, elapsed=None, nbytes=None, fail
     by_dt = {}
     for r in records:
         by_dt[r.dt] = by_dt.get(r.dt, 0) + 1
-    print(f"{len(records)} CSI-2 packets (" + ", ".join(f"DT 0x{k:02x}: {v}" for k, v in sorted(by_dt.items(), key=lambda x: (x[0] is None, x[0]))) + f"), "
+    print(f"{len(records)} CSI-2 packets (" + ", ".join(("DT -: " if k is None else f"DT 0x{k:02x}: ") + str(v) for k, v in sorted(by_dt.items(), key=lambda x: (x[0] is None, x[0] or 0))) + f"), "
           f"{sum(not r.complete for r in records)} incomplete, {stats['resync']} resyncs, {len(statuses)} status records")
+    bad = [(i, r) for i, r in enumerate(records) if not r.complete]
+    for i, r in bad[:8]:
+        dt   = lambda x: "-" if x is None else f"0x{x:02x}"
+        prev = records[i-1].dt if i else None
+        print(f"  incomplete packet #{i}: DT {dt(r.dt)} announced {r.n} bytes, {len(r.data)} arrived "
+              f"({len(r.data)//8} of {(r.n + 7)//8} words), after DT {dt(prev)}")
     good = [f for f in frame_list if f.ok]
     print(f"{len(frame_list)} frames seen, {len(good)} complete" + "".join(f"\n  frame {f.number}: {f.problem}" for f in frame_list if not f.ok))
     if statuses:
