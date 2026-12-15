@@ -133,6 +133,23 @@ PNG and the 10-bit pixels as `.npy` (`usb3_camera_capture.py develop frame_000.n
 --wb 2.0,1.0,1.6` renders it again). A raw sensor looks green without white balance: the green pixels are
 the most sensitive.
 
+### Live view
+
+```
+./bench/usb3_camera.py bringup --fps 5
+./bench/usb3_camera_capture.py live            # window; --backend tk|cv2|mpl|file, --max-width 1280
+```
+
+One thread reads Bulk IN and never waits for the preview; a second one parses, builds frames and
+develops the newest good frame only (frames are skipped when the preview is slower than the camera;
+a backlog of more than 256 chunks of 1 MB is dropped and counted). The terminal shows once per
+second the USB rate, the camera frame rate, the preview rate and the good/bad frames. Keys: `b` next
+Bayer order (the order of the sensor is not verified: press until the colours are right), `l` lock or
+unlock the white balance and exposure (they are computed per frame otherwise and flicker), `f` full
+resolution (slow), `s` save the frame (`frame_live_000.png/.npy`), `q` quit. The window is tkinter, else
+OpenCV, else matplotlib; `--backend file` writes `frame_live.png` for a viewer that reloads. The preview
+is limited by the host: the half-resolution development of a 4K frame takes a fraction of a second in numpy.
+
 First image-stream run on hardware (5 fps, 52 MB/s): 43 MB received in 0.82 s, no packet dropped or
 cut by a full FIFO (high-water mark 4 words), but about one packet per frame was cut by the hardware
 (`hw-cut` counter, valid flag of the hard block dropping in the middle of a packet) and every frame was

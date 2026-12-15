@@ -16,9 +16,16 @@ packets; RAW10 lines are data type 0x2b, the 20 lines of data type 0x37 are opti
   ./bench/usb3_camera.py bringup                    # sensor streaming, D-PHY running.
   ./bench/usb3_camera_capture.py capture --frames 3 # frame_000.png/.npy ... in the current directory.
   ./bench/usb3_camera_capture.py capture --frames 1 --save-raw stream.bin
+  ./bench/usb3_camera_capture.py live               # Live preview window (needs numpy; tkinter, OpenCV or matplotlib).
   ./bench/usb3_camera_capture.py parse stream.bin   # Offline: parse a saved stream.
   ./bench/usb3_camera_capture.py develop frame_000.npy --full --bayer BGGR   # Re-render a saved frame.
   ./bench/usb3_camera_capture.py selftest           # Parser and RAW10 unpacking checks, no hardware.
+
+`live` reads the stream in one thread, parses and develops the newest frame in another and shows it
+in a window (tkinter by default, else OpenCV or matplotlib, `--backend file` writes a PNG): the preview
+skips frames when it is slower than the camera, the USB reading never waits for it. Keys: b next Bayer
+order (to find the right one), l lock the white balance and exposure, f full resolution (slow), s save
+the frame (frame_live_000.png/.npy), q quit.
 
 A frame is kept when it has all its lines and no packet was lost between its frame start and its
 frame end (the "lost" counter of the tags); the device has no frame memory, so when the host does not
@@ -125,49 +132,59 @@ class Frame:
         self.ob_lines = []                 # Payload of the optical black lines (data type 0x37).
         self.ok, self.lost1, self.problem, self.fe_seen = True, lost0, "", False
 
-def frames(records, width=3840, height=2160, bits=10, require_fe=False):
-    """Frames from the records: yields Frame (ok False with `problem` when something is missing).
+class FrameBuilder:
+    """Builds frames from CSI-2 records, one record at a time (`feed` returns a finished Frame or None).
 
     A frame ends with its frame end packet, or, when that one is missing, with the next frame start: the
     hard D-PHY block needs a reset at the start of each burst to find the sync byte again, and the frame end
     follows the last line so closely that it can be swallowed (frame.fe_seen False). The frame is kept when
     all its lines are there and the device loss counter did not move between its start and the next marker
-    (require_fe: only frames with a frame end packet)."""
-    line_bytes = width * bits // 8
-    cur = None
+    (require_fe: only frames with a frame end packet). A finished Frame has ok False with `problem` when
+    something is missing."""
+    def __init__(self, width=3840, height=2160, bits=10, require_fe=False):
+        self.height, self.line_bytes, self.require_fe = height, width * bits // 8, require_fe
+        self.cur = None
 
-    def finish(frame, lost, fe):
+    def finish(self, frame, lost, fe):
         frame.lost1, frame.fe_seen = lost, fe
         if lost != frame.lost0:
             frame.ok, frame.problem = False, frame.problem or f"{(lost - frame.lost0) & 0xffff} packets lost"
-        if len(frame.lines) != height:
-            frame.ok, frame.problem = False, frame.problem or f"{len(frame.lines)} lines of {height}"
-        if require_fe and not fe:
+        if len(frame.lines) != self.height:
+            frame.ok, frame.problem = False, frame.problem or f"{len(frame.lines)} lines of {self.height}"
+        if self.require_fe and not fe:
             frame.ok, frame.problem = False, frame.problem or "no frame end"
         return frame
 
-    for r in records:
-        dt = r.dt
+    def feed(self, r):
+        dt, cur, done = r.dt, self.cur, None
         if dt == DT_FS:
             if cur is not None:
-                yield finish(cur, r.lost, False)
-            cur = Frame(r.wc if r.wc is not None else 0, r.lost)
+                done = self.finish(cur, r.lost, False)
+            self.cur = Frame(r.wc if r.wc is not None else 0, r.lost)
         elif cur is None:
-            continue
+            pass
         elif dt == DT_RAW10:
-            if not r.complete or r.wc != line_bytes or len(r.data) != 4 + r.wc + 2:
+            if not r.complete or r.wc != self.line_bytes or len(r.data) != 4 + r.wc + 2:
                 cur.ok = False
                 cur.problem = cur.problem or (f"damaged line {len(cur.lines)}: {len(r.data)} of {r.n} bytes arrived"
-                                              f" (word count {r.wc}, expected {line_bytes})")
+                                              f" (word count {r.wc}, expected {self.line_bytes})")
             else:
                 cur.lines.append(r.data[4:4 + r.wc])
         elif dt == DT_OB:
             cur.ob += 1
-            if r.complete and r.wc == line_bytes and len(r.data) == 4 + r.wc + 2:
+            if r.complete and r.wc == self.line_bytes and len(r.data) == 4 + r.wc + 2:
                 cur.ob_lines.append(r.data[4:4 + r.wc])
         elif dt == DT_FE:
-            yield finish(cur, r.lost, True)
-            cur = None
+            done, self.cur = self.finish(cur, r.lost, True), None
+        return done
+
+def frames(records, width=3840, height=2160, bits=10, require_fe=False):
+    """Frames from the records (see FrameBuilder): yields Frame, ok False with `problem` when something is missing."""
+    builder = FrameBuilder(width, height, bits, require_fe)
+    for r in records:
+        f = builder.feed(r)
+        if f is not None:
+            yield f
 
 # RAW10 -------------------------------------------------------------------------------------------
 
@@ -291,9 +308,10 @@ def estimate_black(frame, width):
     mean = sum(px) / len(px)
     return mean if 0 <= mean < 400 else None
 
-def develop(img, bayer="RGGB", black=None, wb="gray", gamma=2.2, full=False, white_pct=99.7):
+def develop(img, bayer="RGGB", black=None, wb="gray", gamma=2.2, full=False, white_pct=99.7, white=None):
     """10-bit mosaic (numpy uint16) -> (uint8 RGB image, info): black level subtracted, white balance, stretch, gamma.
-    wb: "gray" (gray world), "none", or (r, g, b) gains. black: counts, or None (1st percentile of the image)."""
+    wb: "gray" (gray world), "none", or (r, g, b) gains. black: counts, or None (1st percentile of the image).
+    white: level mapped to full scale after the gains, or None (percentile white_pct of the image)."""
     import numpy as np
     f = img.astype(np.float32)
     if black is None:
@@ -309,7 +327,8 @@ def develop(img, bayer="RGGB", black=None, wb="gray", gamma=2.2, full=False, whi
     else:
         gains = np.array(wb, dtype=np.float32)
     rgb = rgb * gains
-    white = float(np.percentile(rgb[::4, ::4], white_pct)) + 1e-6
+    if white is None:
+        white = float(np.percentile(rgb[::4, ::4], white_pct)) + 1e-6
     out = np.clip(rgb / white, 0, 1) ** np.float32(1.0 / gamma)
     return (out * 255 + 0.5).astype(np.uint8), {"black": black, "gains": [float(g) for g in gains], "white": white}
 
@@ -381,6 +400,350 @@ def capture(nbytes, queue=8, transfer=1 << 20, timeout=15.0, settle=0.3):
     while any(t.isSubmitted() for t in transfers) and time.time() - t2 < 3.0:
         context.handleEventsTimeout(0.1)
     return b"".join(chunks), t1 - t0, state["fail"]
+
+# Live view ---------------------------------------------------------------------------------------
+
+class Settings:
+    """Preview settings shared by the window and the worker thread (`version` increases at each change)."""
+    BAYER_ORDERS = ("RGGB", "BGGR", "GRBG", "GBRG")
+
+    def __init__(self, args):
+        self.bayer, self.full, self.gamma, self.black = args.bayer, args.full, args.gamma, args.black
+        self.wb      = args.wb if args.wb in ("gray", "none") else tuple(float(v) for v in args.wb.split(","))
+        self.locked  = None          # (gains, white level) while the white balance and exposure are locked.
+        self.version = 0
+        self.save    = False
+
+    def changed(self):
+        self.version += 1
+
+class LiveWorker:
+    """Parses the byte stream chunk by chunk, builds frames, keeps the newest good one and develops it.
+
+    Only the newest frame is developed: when the preview is slower than the camera, the frames in
+    between are skipped (the USB reading is in another thread and never waits for the preview)."""
+    MAX_BACKLOG = 256                                    # Chunks queued before the oldest data is dropped.
+
+    def __init__(self, settings, width=3840, height=2160, max_width=1280, require_fe=False, out="frame"):
+        self.settings, self.width, self.max_width, self.out = settings, width, max_width, out
+        self.builder = FrameBuilder(width, height, require_fe=require_fe)
+        self.buf     = bytearray()
+        self.latest  = None                              # Newest good frame, not developed yet.
+        self.img, self.black, self.rgb = None, None, None  # Last frame: 10-bit mosaic, black level, developed image.
+        self.shown   = -1                                # Settings version of the last developed image.
+        self.info    = None
+        self.image, self.image_id = None, 0              # Image to show (decimated to max_width), counter.
+        self.saved   = 0
+        self.error   = None
+        self.stats   = {"ok": 0, "bad": 0, "shown": 0, "backlog_drops": 0, "resync": 0, "problem": ""}
+
+    def process(self, chunk):
+        """Parses one chunk of the stream."""
+        self.buf += chunk
+        records, statuses, used, stats = parse(self.buf)
+        del self.buf[:used]
+        self.stats["resync"] += stats["resync"]
+        for r in records:
+            f = self.builder.feed(r)
+            if f is None:
+                continue
+            if f.ok:
+                self.stats["ok"] += 1
+                self.latest = f
+            else:
+                self.stats["bad"] += 1
+                self.stats["problem"] = f"frame {f.number}: {f.problem}"
+
+    def drop_backlog(self):
+        self.buf = bytearray()
+        self.builder.cur = None
+        self.stats["backlog_drops"] += 1
+
+    def render(self):
+        """Develops the newest frame (or the last one again when the settings changed). True when the image changed."""
+        import numpy as np
+        s, new = self.settings, self.latest
+        if new is not None:
+            self.latest = None
+            self.img, self.black = unpack_raw10(new.lines, self.width), estimate_black(new, self.width)
+        elif self.img is None or s.version == self.shown:
+            return False
+        version = s.version
+        wb, white = (s.wb, None) if s.locked is None else s.locked
+        black = s.black if s.black is not None else self.black
+        rgb, self.info = develop(self.img, s.bayer, black, wb, s.gamma, s.full, white=white)
+        step = -(-rgb.shape[1] // self.max_width)
+        self.rgb, self.shown = rgb, version
+        self.image = np.ascontiguousarray(rgb[::step, ::step])
+        self.image_id += 1
+        self.stats["shown"] += 1
+        return True
+
+    def save_current(self):
+        import numpy as np
+        if self.img is None or self.rgb is None:
+            print("nothing to save yet")
+            return
+        prefix = f"{self.out}_live_{self.saved:03d}"
+        self.saved += 1
+        np.save(f"{prefix}.npy", self.img)
+        write_png(f"{prefix}.png", self.rgb)
+        print(f"saved {prefix}.png and {prefix}.npy")
+
+    def run(self, source, stop):
+        import queue
+        try:
+            while not stop.is_set():
+                try:
+                    chunk = source.get(timeout=0.1)
+                except queue.Empty:
+                    chunk = None
+                while chunk is not None:
+                    if source.qsize() > self.MAX_BACKLOG:
+                        while True:
+                            try:
+                                source.get_nowait()
+                            except queue.Empty:
+                                break
+                        self.drop_backlog()
+                        break
+                    self.process(chunk)
+                    try:
+                        chunk = source.get_nowait()
+                    except queue.Empty:
+                        chunk = None
+                if self.settings.save:
+                    self.settings.save = False
+                    self.save_current()
+                self.render()
+        except Exception:
+            import traceback
+            self.error = traceback.format_exc()
+            stop.set()
+
+class LiveReader:
+    """Reads Bulk IN with queued asynchronous transfers and puts the chunks in a queue (own thread: all the
+    libusb calls after the constructor are made by that thread)."""
+    def __init__(self, source, queue=8, transfer=1 << 20):
+        import usb1
+        self.usb1, self.source, self.queue, self.transfer = usb1, source, queue, transfer
+        self.context = usb1.USBContext()
+        self.handle  = self.context.openByVendorIDAndProductID(USB3_VID, USB3_PID)
+        if self.handle is None:
+            raise SystemExit(f"Device {USB3_VID:04x}:{USB3_PID:04x} not found.")
+        self.handle.claimInterface(0)
+        self.bytes, self.failures, self.error = 0, 0, None
+
+    def run(self, stop):
+        usb1 = self.usb1
+        from usb3_camera import command, OP_STREAM, OP_CLEAR
+        def callback(t):
+            st = t.getStatus()
+            if st == usb1.TRANSFER_COMPLETED:
+                n = t.getActualLength()
+                self.bytes += n
+                self.source.put(bytes(t.getBuffer()[:n]))
+            elif st != usb1.TRANSFER_CANCELLED:
+                self.failures += 1
+            if not stop.is_set() and st != usb1.TRANSFER_CANCELLED:
+                t.submit()
+        transfers = []
+        try:
+            for _ in range(self.queue):
+                t = self.handle.getTransfer()
+                t.setBulk(EP_IN, self.transfer, callback=callback, timeout=5000)
+                t.submit()
+                transfers.append(t)
+            self.handle.bulkWrite(EP_OUT, command(OP_CLEAR))
+            self.handle.bulkWrite(EP_OUT, command(OP_STREAM, arg=1))
+            while not stop.is_set():
+                self.context.handleEventsTimeout(0.05)
+        except Exception:
+            import traceback
+            self.error = traceback.format_exc()
+            stop.set()
+        finally:
+            try:
+                self.handle.bulkWrite(EP_OUT, command(OP_STREAM, arg=0))
+            except Exception:
+                pass
+            for t in transfers:
+                try:
+                    t.cancel()
+                except usb1.USBError:
+                    pass
+            t0 = time.time()
+            while any(t.isSubmitted() for t in transfers) and time.time() - t0 < 3.0:
+                self.context.handleEventsTimeout(0.1)
+
+class LiveView:
+    """Keys, statistics line and the display backends of the live view."""
+    HELP = "keys: q quit, b next Bayer order, l lock/unlock white balance and exposure, f full/half resolution, s save frame"
+
+    def __init__(self, settings, worker, reader, stop):
+        self.settings, self.worker, self.reader, self.stop = settings, worker, reader, stop
+        self.t0 = self.t = time.time()
+        self.last, self.problem, self.title = (0, 0, 0), "", "IMX585 live"
+
+    def key(self, k):
+        s, w = self.settings, self.worker
+        if k in ("q", "Q", "\x1b"):
+            self.stop.set()
+        elif k in ("b", "B"):
+            s.bayer = s.BAYER_ORDERS[(s.BAYER_ORDERS.index(s.bayer) + 1) % 4]
+            s.changed()
+            print(f"Bayer order {s.bayer}")
+        elif k in ("l", "L"):
+            if s.locked is not None:
+                s.locked = None
+            elif w.info is not None:
+                s.locked = (tuple(w.info["gains"]), w.info["white"])
+            print("white balance and exposure " + ("locked" if s.locked else "automatic"))
+            s.changed()
+        elif k in ("f", "F"):
+            s.full = not s.full
+            print("full resolution (slow)" if s.full else "half resolution")
+            s.changed()
+        elif k in ("s", "S"):
+            s.save = True
+
+    def report(self):
+        """Prints the statistics once per second."""
+        now = time.time()
+        if now - self.t < 1.0:
+            return
+        st, rd = self.worker.stats, self.reader
+        cur = (rd.bytes, st["ok"], st["shown"])
+        dt  = now - self.t
+        rate, fps, shown = ((c - l) / dt for c, l in zip(cur, self.last))
+        self.t, self.last = now, cur
+        line = (f"{rate/1e6:5.1f} MB/s, camera {fps:4.1f} frames/s, shown {shown:4.1f}/s, "
+                f"good {st['ok']}, bad {st['bad']}, backlog drops {st['backlog_drops']}, resyncs {st['resync']}"
+                + (f", USB failures {rd.failures}" if rd.failures else ""))
+        self.title = f"IMX585 live: {line}"
+        print(line)
+        if st["problem"] != self.problem:
+            self.problem = st["problem"]
+            print(f"  last bad frame: {self.problem}")
+        if cur[0] == 0 and now - self.t0 > 3:
+            print("  no data: is the sensor streaming? (./bench/usb3_camera.py bringup --fps 5)")
+
+def ui_tk(view):
+    import tkinter as tk
+    root  = tk.Tk()
+    root.title(view.title)
+    label = tk.Label(root, text="waiting for a frame...")
+    label.pack()
+    shown = [-1]
+    def tick():
+        if view.stop.is_set():
+            root.destroy()
+            return
+        rgb, n = view.worker.image, view.worker.image_id
+        if rgb is not None and n != shown[0]:
+            h, w  = rgb.shape[:2]
+            photo = tk.PhotoImage(data=b"P6 %d %d 255\n" % (w, h) + rgb.tobytes(), format="PPM")
+            label.configure(image=photo, text="")
+            label.image, shown[0] = photo, n
+        view.report()
+        root.title(view.title)
+        root.after(20, tick)
+    root.bind("<Key>", lambda e: view.key(e.char))
+    root.protocol("WM_DELETE_WINDOW", view.stop.set)
+    tick()
+    root.mainloop()
+
+def ui_cv2(view):
+    import cv2
+    shown = -1
+    while not view.stop.is_set():
+        rgb, n = view.worker.image, view.worker.image_id
+        if rgb is not None and n != shown:
+            cv2.imshow("IMX585 live", cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR))
+            shown = n
+        k = cv2.waitKey(20)
+        if k >= 0:
+            view.key(chr(k & 0xff))
+        view.report()
+    cv2.destroyAllWindows()
+
+def ui_mpl(view):
+    import matplotlib.pyplot as plt
+    for k in ("keymap.save", "keymap.fullscreen", "keymap.yscale", "keymap.quit"):
+        plt.rcParams[k] = []                         # The keys of the live view come first.
+    fig, ax = plt.subplots()
+    ax.axis("off")
+    fig.canvas.mpl_connect("key_press_event", lambda e: view.key(e.key or ""))
+    fig.canvas.mpl_connect("close_event", lambda e: view.stop.set())
+    shown, im = -1, None
+    while not view.stop.is_set():
+        rgb, n = view.worker.image, view.worker.image_id
+        if rgb is not None and n != shown:
+            if im is None:
+                im = ax.imshow(rgb)
+            else:
+                im.set_data(rgb)
+            shown = n
+        view.report()
+        fig.canvas.manager.set_window_title(view.title)
+        plt.pause(0.02)
+    plt.close(fig)
+
+def ui_file(view, out):
+    """No window: writes <out>_live.png at each new image (open it with any viewer that reloads)."""
+    shown = -1
+    while not view.stop.is_set():
+        rgb, n = view.worker.image, view.worker.image_id
+        if rgb is not None and n != shown:
+            write_png(out + "_live.tmp", rgb)
+            os.replace(out + "_live.tmp", out + "_live.png")
+            shown = n
+        view.report()
+        time.sleep(0.05)
+
+def pick_backend(name):
+    if name != "auto":
+        return name
+    try:
+        import tkinter
+        tkinter.Tk().destroy()
+        return "tk"
+    except Exception:
+        pass
+    for module, backend in (("cv2", "cv2"), ("matplotlib", "mpl")):
+        try:
+            __import__(module)
+            return backend
+        except ImportError:
+            pass
+    return "file"
+
+def live(args):
+    import queue
+    import threading
+    import numpy                                          # Fail early when it is missing.
+    settings = Settings(args)
+    source, stop = queue.Queue(), threading.Event()
+    worker  = LiveWorker(settings, args.width, args.height, args.max_width, args.require_fe, args.out)
+    reader  = LiveReader(source, queue=args.queue)
+    view    = LiveView(settings, worker, reader, stop)
+    backend = pick_backend(args.backend)
+    print(f"Live view ({backend}). {LiveView.HELP}" if backend != "file" else f"Live view: writing {args.out}_live.png (Ctrl-C to stop).")
+    threads = [threading.Thread(target=reader.run, args=(stop,), daemon=True),
+               threading.Thread(target=worker.run, args=(source, stop), daemon=True)]
+    for t in threads:
+        t.start()
+    try:
+        {"tk": ui_tk, "cv2": ui_cv2, "mpl": ui_mpl, "file": lambda v: ui_file(v, args.out)}[backend](view)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        stop.set()
+        for t in threads:
+            t.join(10)
+    for who, err in (("reader", reader.error), ("worker", worker.error)):
+        if err:
+            print(f"{who} stopped on an error:\n{err}")
 
 # Self test ---------------------------------------------------------------------------------------
 
@@ -500,8 +863,10 @@ def selftest():
     try:
         import numpy as np
     except ImportError:
+        have_np = False
         print("numpy not installed: RAW10 numpy path not checked")
     else:
+        have_np = True
         img = unpack_raw10([line, line[::-1]], 16)
         assert img.shape == (2, 16) and img.dtype == np.uint16
         assert list(img[0]) == ref and list(img[1]) == unpack_raw10_py(line[::-1])
@@ -529,6 +894,28 @@ def selftest():
         assert data[:8] == b"\x89PNG\r\n\x1a\n" and data.endswith(b"\x00\x00\x00\x00IEND\xaeB`\x82"), data[-12:]
         os.remove("/tmp/_camera_selftest.png")
         print("numpy RAW10 / demosaic / PNG checks OK")
+
+    # 7. Live pipeline without USB: chunks of odd sizes in, newest good frame out, settings changes re-develop it.
+    ns = argparse.Namespace(bayer="RGGB", full=False, gamma=2.2, black=None, wb="gray")
+    settings = Settings(ns)
+    worker   = LiveWorker(settings, width, 4, max_width=8)
+    stream   = frame_stream(1, 0, n_lines=4) + frame_stream(2, 0, n_lines=4) + frame_stream(3, 0, n_lines=3)
+    for i in range(0, len(stream), 37):
+        worker.process(stream[i:i + 37])
+    assert worker.stats["ok"] == 2 and worker.stats["bad"] == 1 and worker.latest.number == 2 and worker.stats["resync"] == 0, worker.stats
+    assert "3 lines of 4" in worker.stats["problem"], worker.stats
+    worker.drop_backlog()
+    assert worker.stats["backlog_drops"] == 1 and not worker.buf and worker.builder.cur is None
+    if have_np:
+        assert worker.render() and worker.image.shape == (2, 8, 3) and worker.image_id == 1, worker.image
+        assert not worker.render()                                        # Nothing new.
+        settings.bayer = "BGGR"; settings.changed()
+        assert worker.render() and worker.image_id == 2
+        settings.locked = (tuple(worker.info["gains"]), worker.info["white"]); settings.changed()
+        assert worker.render() and worker.image_id == 3
+        print("live pipeline checks OK (parser + develop)")
+    else:
+        print("live pipeline: parser checks OK (numpy not installed: develop not checked)")
     print("selftest OK")
 
 # Main --------------------------------------------------------------------------------------------
@@ -559,7 +946,7 @@ def report(records, statuses, stats, frame_list, elapsed=None, nbytes=None, fail
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("cmd", choices=["capture", "parse", "develop", "selftest"])
+    parser.add_argument("cmd", choices=["capture", "live", "parse", "develop", "selftest"])
     parser.add_argument("file", nargs="?", help="Stream file (parse) or 10-bit frame .npy (develop).")
     parser.add_argument("--frames",   default=1, type=int, help="Frames to keep (capture).")
     parser.add_argument("--width",    default=3840, type=int)
@@ -573,6 +960,8 @@ def main():
     parser.add_argument("--save-raw", default=None, help="Also save the received stream.")
     parser.add_argument("--require-fe", action="store_true", help="Keep only frames that have their frame end packet.")
     parser.add_argument("--queue",    default=8, type=int, help="Queued USB transfers.")
+    parser.add_argument("--max-width", default=1280, type=int, help="Widest image shown by live (decimated above, the saved frames are not).")
+    parser.add_argument("--backend",  default="auto", choices=["auto", "tk", "cv2", "mpl", "file"], help="Window of live: tkinter, OpenCV, matplotlib, or PNG file.")
     parser.add_argument("--timeout",  default=20.0, type=float, help="Seconds.")
     args = parser.parse_args()
 
@@ -581,6 +970,9 @@ def main():
         return
 
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    if args.cmd == "live":
+        live(args)
+        return
     if args.cmd == "develop":
         import numpy as np
         img  = np.load(args.file)
