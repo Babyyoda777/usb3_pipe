@@ -163,6 +163,27 @@ sensor: a wrong CRC means that the data was corrupted on the way (link or FPGA),
 that the noise comes from the sensor and its settings (the init sequence leaves the gain at 0, low
 conversion gain, 10-bit conversion, exposure 1000 lines).
 
+### Recording
+
+```
+./bench/usb3_camera.py bringup --fps 25               # above about 27 fps the 4 KB FIFO overflows: 25 fps is clean
+./bench/usb3_camera_capture.py record --seconds 10    # no preview: rec_000.raw10 + rec_000.json
+./bench/usb3_camera_capture.py video rec_000          # rec_000.mp4 (ffmpeg), or rec_000_frames/*.png without ffmpeg
+```
+
+`record` (or `live --record`, or the `r` key of the live view, which starts and stops a recording)
+writes every good frame as packed RAW10, as the sensor sent it, one after the other without headers
+(10.37 MB per 4K frame: 259 MB/s, 15.5 GB per minute at 25 fps; write to the internal SSD), and the
+index `rec_NNN.json`: size, Bayer order, black level, and for each frame the sensor frame number and
+the host time. A writer thread does the disk writes; when the disk cannot follow, frames are dropped
+and counted (`NOT WRITTEN` in the statistics line). Frames with a missing packet are not recorded
+(`bad_frames` in the index); `video` repeats the previous frame where the sensor frame numbers show a
+gap (up to 15 in a row), so the video keeps its timing. The video is developed with one white balance
+and white level for all frames (from the middle frame, or `--wb R,G,B`), so it does not flicker;
+`--full` for the full-resolution demosaic (slow), `--max-width` to reduce, `--fps` for the playback rate.
+Raw frames can also be read with `numpy` directly: `np.fromfile(f, np.uint8, 10368000, offset=n*10368000)`
+then `unpack_raw10_buf(buf, 3840, 2160)`.
+
 First image-stream run on hardware (5 fps, 52 MB/s): 43 MB received in 0.82 s, no packet dropped or
 cut by a full FIFO (high-water mark 4 words), but about one packet per frame was cut by the hardware
 (`hw-cut` counter, valid flag of the hard block dropping in the middle of a packet) and every frame was

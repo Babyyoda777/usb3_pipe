@@ -17,6 +17,8 @@ packets; RAW10 lines are data type 0x2b, the 20 lines of data type 0x37 are opti
   ./bench/usb3_camera_capture.py capture --frames 3 # frame_000.png/.npy ... in the current directory.
   ./bench/usb3_camera_capture.py capture --frames 1 --save-raw stream.bin
   ./bench/usb3_camera_capture.py live               # Live preview in the browser (needs numpy).
+  ./bench/usb3_camera_capture.py record --seconds 10   # rec_000.raw10 + rec_000.json (25 fps: 259 MB/s, 15.5 GB per minute).
+  ./bench/usb3_camera_capture.py video rec_000      # rec_000.mp4 (ffmpeg), fixed white balance, repeated frames for gaps.
   ./bench/usb3_camera_capture.py parse stream.bin   # Offline: parse a saved stream.
   ./bench/usb3_camera_capture.py develop frame_000.npy --full --bayer BGGR   # Re-render a saved frame.
   ./bench/usb3_camera_capture.py selftest           # Parser and RAW10 unpacking checks, no hardware.
@@ -217,15 +219,19 @@ def unpack_raw10_py(line):
             out.append(b[k] << 2 | (b[4] >> (2*k)) & 3)
     return out
 
-def unpack_raw10(lines, width):
-    """List of packed lines -> numpy uint16 array (height, width)."""
+def unpack_raw10_buf(buf, width, height):
+    """Packed RAW10 frame (bytes, height lines of width*10/8 bytes) -> numpy uint16 array (height, width)."""
     import numpy as np
-    a  = np.frombuffer(b"".join(lines), dtype=np.uint8).reshape(len(lines), width//4, 5)
+    a  = np.frombuffer(buf, dtype=np.uint8).reshape(height, width//4, 5)
     lo = a[:, :, 4]
-    px = np.empty((len(lines), width//4, 4), dtype=np.uint16)
+    px = np.empty((height, width//4, 4), dtype=np.uint16)
     for k in range(4):
         px[:, :, k] = (a[:, :, k].astype(np.uint16) << 2) | ((lo >> (2*k)) & 3)
-    return px.reshape(len(lines), width)
+    return px.reshape(height, width)
+
+def unpack_raw10(lines, width):
+    """List of packed lines -> numpy uint16 array (height, width)."""
+    return unpack_raw10_buf(b"".join(lines), width, len(lines))
 
 def demosaic_half(img, bayer="RGGB"):
     """Half-resolution RGB (uint8) from a Bayer array of 10-bit pixels: no interpolation, one RGB per 2x2 cell."""
@@ -456,9 +462,62 @@ class Settings:
         self.locked  = None          # (gains, white level) while the white balance and exposure are locked.
         self.version = 0
         self.save    = False
+        self.record  = bool(getattr(args, "record", False))
 
     def changed(self):
         self.version += 1
+
+class Recorder:
+    """Writes the good frames as packed RAW10, one after the other without headers (frame_bytes each, as the
+    sensor sent them, optical black lines left out), in <prefix>.raw10 and, when closed, <prefix>.json with the
+    sensor frame number and the host time of each frame. A writer thread does the disk writes: when the disk
+    cannot follow, frames are dropped and counted (`dropped`) after `queue_frames` frames are waiting."""
+    def __init__(self, prefix, meta, queue_frames=48):
+        import queue
+        import threading
+        self.prefix, self.meta = prefix, dict(meta)
+        self.queue, self.index = queue.Queue(queue_frames), []
+        self.dropped, self.bytes, self.error = 0, 0, None
+        self.file   = open(prefix + ".raw10", "wb")
+        self.thread = threading.Thread(target=self.run, daemon=True)
+        self.thread.start()
+
+    @property
+    def frames(self):
+        return len(self.index)
+
+    def add(self, frame):
+        import queue
+        try:
+            self.queue.put_nowait((frame.number, time.time(), b"".join(frame.lines)))
+        except queue.Full:
+            self.dropped += 1
+
+    def run(self):
+        try:
+            while True:
+                item = self.queue.get()
+                if item is None:
+                    break
+                number, t, data = item
+                self.file.write(data)
+                self.index.append([number, round(t, 4)])
+                self.bytes += len(data)
+        except Exception:
+            import traceback
+            self.error = traceback.format_exc()
+
+    def close(self, **extra):
+        import json
+        self.queue.put(None)
+        self.thread.join()
+        self.file.close()
+        t = [i[1] for i in self.index]
+        rate = (len(t) - 1) / (t[-1] - t[0]) if len(t) > 1 and t[-1] > t[0] else 0.0
+        self.meta.update(extra, frames=self.index, recorder_dropped=self.dropped, measured_fps=round(rate, 3))
+        with open(self.prefix + ".json", "w") as f:
+            json.dump(self.meta, f)
+        return rate
 
 class LiveWorker:
     """Parses the byte stream chunk by chunk, builds frames, keeps the newest good one and develops it.
@@ -470,10 +529,13 @@ class LiveWorker:
     thread and never waits for the preview)."""
     MAX_BACKLOG = 256                                    # Chunks queued before the oldest data is dropped.
 
-    def __init__(self, settings, width=3840, height=2160, max_width=1280, require_fe=False, out="frame", jobs=3, check_crc=0):
+    def __init__(self, settings, width=3840, height=2160, max_width=1280, require_fe=False, out="frame", jobs=3, check_crc=0,
+                 preview=True, rec_prefix="rec", fps=25.0):
         import threading
         from concurrent.futures import ThreadPoolExecutor
         self.settings, self.width, self.max_width, self.out, self.jobs = settings, width, max_width, out, jobs
+        self.height, self.preview, self.rec_prefix, self.fps = height, preview, rec_prefix, fps
+        self.recorder, self.last_recording, self.rec_bad0 = None, None, 0
         self.builder = FrameBuilder(width, height, require_fe=require_fe, check_crc=check_crc)
         self.buf     = bytearray()
         self.lock    = threading.Lock()
@@ -508,6 +570,8 @@ class LiveWorker:
             if f.ok:
                 self.stats["ok"] += 1
                 self.latest = f
+                if self.recorder is not None:
+                    self.recorder.add(f)
             else:
                 self.stats["bad"] += 1
                 self.stats["problem"] = f"frame {f.number}: {f.problem}"
@@ -521,6 +585,9 @@ class LiveWorker:
         """Starts developing the newest frame when a job is free, or the last frame again when the settings
         changed and nothing else is running. Returns True when a job was started."""
         s = self.settings
+        if not self.preview:
+            self.latest = None
+            return False
         with self.lock:
             if self.inflight >= self.jobs:
                 return False
@@ -574,6 +641,39 @@ class LiveWorker:
             time.sleep(0.005)
         return False
 
+    def start_recording(self):
+        """Starts <rec_prefix>_NNN.raw10 (first unused number); the settings say where the preview is at."""
+        import shutil
+        n = 0
+        while os.path.exists(f"{self.rec_prefix}_{n:03d}.raw10") or os.path.exists(f"{self.rec_prefix}_{n:03d}.json"):
+            n += 1
+        prefix = f"{self.rec_prefix}_{n:03d}"
+        s = self.settings
+        meta = {"format": "raw10-packed", "width": self.width, "height": self.height, "line_bytes": self.width * 10 // 8,
+                "frame_bytes": self.width * 10 // 8 * self.height, "bayer": s.bayer, "black": s.black if s.black is not None else 50.0,
+                "nominal_fps": self.fps, "started": time.strftime("%Y-%m-%d %H:%M:%S")}
+        free = shutil.disk_usage(os.path.dirname(os.path.abspath(prefix))).free
+        try:
+            self.recorder = Recorder(prefix, meta)
+        except OSError as e:
+            print(f"cannot record to {prefix}.raw10: {e}")
+            s.record = False
+            return
+        self.rec_bad0 = self.stats["bad"]
+        print(f"recording to {prefix}.raw10 ({meta['frame_bytes']/1e6:.1f} MB per frame, {free/1e9:.0f} GB free: "
+              f"{free/meta['frame_bytes']/self.fps:.0f} s at {self.fps:g} fps)")
+
+    def finish_recording(self):
+        rec, self.recorder = self.recorder, None
+        if rec is None:
+            return
+        rate = rec.close(bad_frames=self.stats["bad"] - self.rec_bad0)
+        self.last_recording = {"prefix": rec.prefix, "frames": rec.frames, "bytes": rec.bytes, "dropped": rec.dropped,
+                               "bad": self.stats["bad"] - self.rec_bad0, "fps": rate, "error": rec.error}
+        print(f"recording finished: {rec.prefix}.raw10, {rec.frames} frames, {rec.bytes/1e9:.2f} GB, {rate:.1f} frames/s measured, "
+              f"{self.last_recording['bad']} bad frames not recorded, {rec.dropped} frames not written (disk too slow)"
+              + (f"\n{rec.error}" if rec.error else ""))
+
     def save_current(self):
         import numpy as np
         with self.lock:
@@ -615,12 +715,18 @@ class LiveWorker:
                 if self.settings.save:
                     self.settings.save = False
                     self.save_current()
+                if self.settings.record != (self.recorder is not None):
+                    if self.settings.record:
+                        self.start_recording()
+                    else:
+                        self.finish_recording()
                 self.dispatch()
         except Exception:
             import traceback
             self.error = traceback.format_exc()
             stop.set()
         finally:
+            self.finish_recording()
             self.pool.shutdown(wait=True)
 
 class LiveReader:
@@ -680,7 +786,7 @@ class LiveReader:
 
 class LiveView:
     """Keys, statistics line and the display backends of the live view."""
-    HELP = "keys: q quit, b next Bayer order, l lock/unlock white balance and exposure, f full/half resolution, [ ] black level -/+1, s save frame"
+    HELP = "keys: q quit, b next Bayer order, l lock/unlock white balance and exposure, f full/half resolution, [ ] black level -/+1, s save frame, r start/stop recording"
 
     def __init__(self, settings, worker, reader, stop):
         self.settings, self.worker, self.reader, self.stop = settings, worker, reader, stop
@@ -713,6 +819,8 @@ class LiveView:
             print(f"black level {s.black:.0f}")
         elif k in ("s", "S"):
             s.save = True
+        elif k in ("r", "R"):
+            s.record = not s.record
 
     def report(self):
         """Prints the statistics once per second."""
@@ -730,7 +838,9 @@ class LiveView:
                 + (f", black {info['black']:.0f}" + (f" (optical black lines: {self.worker.ob_black:.1f})" if self.worker.ob_black is not None else "")
                    + f", peak signal {info['white']:.0f}/1023" if info else "")
                 + (f", CRC errors {st['crc_bad']} of {st['crc_lines']} lines" if st["crc_lines"] else "")
-                + (f", USB failures {rd.failures}" if rd.failures else ""))
+                + (f", USB failures {rd.failures}" if rd.failures else "")
+                + ((f", REC {self.worker.recorder.frames} frames {self.worker.recorder.bytes/1e9:.2f} GB"
+                    + (f", {self.worker.recorder.dropped} NOT WRITTEN" if self.worker.recorder.dropped else "")) if self.worker.recorder else ""))
         self.title = f"IMX585 live: {line}"
         print(line)
         if st["problem"] != self.problem:
@@ -805,7 +915,7 @@ PAGE = b"""<!doctype html><meta charset=utf-8><title>IMX585 live</title>
 img{display:block;margin:0 auto;max-width:100vw;max-height:calc(100vh - 3em)}</style>
 <div id=s>waiting for a frame...</div><img id=i>
 <script>
-const KEYS = "   keys: b Bayer order, l lock white balance/exposure, f full resolution, [ ] black level, s save, q quit";
+const KEYS = "   keys: b Bayer order, l lock white balance/exposure, f full resolution, [ ] black level, s save, r record, q quit";
 let n = -1;
 const wait = ms => new Promise(t => setTimeout(t, ms));
 async function loop() {
@@ -921,7 +1031,8 @@ def live(args):
     import numpy                                          # Fail early when it is missing.
     settings = Settings(args)
     source, stop = queue.Queue(), threading.Event()
-    worker  = LiveWorker(settings, args.width, args.height, args.max_width, args.require_fe, args.out, args.jobs, args.check_crc)
+    worker  = LiveWorker(settings, args.width, args.height, args.max_width or 1280, args.require_fe, args.out, args.jobs, args.check_crc,
+                         rec_prefix=args.rec_prefix, fps=args.fps)
     reader  = LiveReader(source, queue=args.queue)
     view    = LiveView(settings, worker, reader, stop)
     backend = pick_backend(args.backend)
@@ -943,6 +1054,121 @@ def live(args):
     for who, err in (("reader", reader.error), ("worker", worker.error)):
         if err:
             print(f"{who} stopped on an error:\n{err}")
+
+# Recording ---------------------------------------------------------------------------------------
+
+def record(args):
+    """Records --seconds of good frames to <rec-prefix>_NNN.raw10 (+ .json) without a preview."""
+    import queue
+    import threading
+    settings = Settings(args)
+    settings.record = True
+    source, stop = queue.Queue(), threading.Event()
+    worker  = LiveWorker(settings, args.width, args.height, 1280, args.require_fe, args.out, 1, args.check_crc,
+                         preview=False, rec_prefix=args.rec_prefix, fps=args.fps)
+    reader  = LiveReader(source, queue=args.queue)
+    view    = LiveView(settings, worker, reader, stop)
+    threads = [threading.Thread(target=reader.run, args=(stop,), daemon=True),
+               threading.Thread(target=worker.run, args=(source, stop), daemon=True)]
+    for t in threads:
+        t.start()
+    t0 = time.time()
+    try:
+        while time.time() - t0 < args.seconds and not stop.is_set():
+            view.report()
+            time.sleep(0.1)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        stop.set()                                       # The worker closes the recording (writes the index).
+        for t in threads:
+            t.join(120)
+    for who, err in (("reader", reader.error), ("worker", worker.error)):
+        if err:
+            print(f"{who} stopped on an error:\n{err}")
+
+def ffmpeg_command(width, height, fps, out):
+    return ["ffmpeg", "-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{width}x{height}", "-r", f"{fps:g}",
+            "-i", "-", "-c:v", "libx264", "-preset", "veryfast", "-crf", "16", "-pix_fmt", "yuv420p", out]
+
+def video(args, encoder=None):
+    """Develops a recording (<prefix>.raw10 + .json) to a video file with ffmpeg (or numbered PNG files without it).
+    The white balance and the exposure are fixed for the whole video (taken from the middle frame, or --wb), a frame
+    that the sensor numbered but the recording lacks is repeated (up to 15 in a row) to keep the timing."""
+    import json
+    import shutil
+    import subprocess
+    from concurrent.futures import ThreadPoolExecutor
+    base = args.file[:-len(".raw10")] if args.file.endswith((".raw10", ".json")) else args.file
+    base = base[:-len(".json")] if base.endswith(".json") else base
+    meta   = json.load(open(base + ".json"))
+    width, height, fb = meta["width"], meta["height"], meta["frame_bytes"]
+    index  = meta["frames"][:os.path.getsize(base + ".raw10") // fb]
+    if not index:
+        raise SystemExit(f"{base}.raw10 has no complete frame.")
+    bayer  = args.bayer if args.bayer_given else meta.get("bayer", "RGGB")
+    fps    = args.fps if args.fps_given else meta.get("nominal_fps", 25.0)
+    max_w  = args.max_width or 1 << 30
+    fd     = os.open(base + ".raw10", os.O_RDONLY)
+    def load(i):
+        return unpack_raw10_buf(os.pread(fd, fb, i * fb), width, height)
+    wb = args.wb if args.wb in ("gray", "none") else tuple(float(v) for v in args.wb.split(","))
+    mid = len(index) // 2
+    _, info = develop(load(mid), bayer, args.black, wb, args.gamma, args.full)
+    gains, white = tuple(info["gains"]), info["white"]
+    def work(i):
+        rgb, _ = develop(load(i), bayer, args.black, gains, args.gamma, args.full, white=white)
+        return downscale(rgb, max_w)
+
+    first = work(mid)
+    out_w, out_h = first.shape[1], first.shape[0]
+    out = args.out if args.out != "frame" else base + ".mp4"
+    cmd = encoder
+    if cmd is None and not args.png and shutil.which("ffmpeg"):
+        cmd = ffmpeg_command(out_w, out_h, fps, out)
+    proc, folder, counter = None, None, [0]
+    if cmd is not None:
+        proc = subprocess.Popen(cmd, stdin=subprocess.PIPE)
+    else:
+        folder = base + "_frames"
+        os.makedirs(folder, exist_ok=True)
+    def emit(img):
+        if proc is not None:
+            proc.stdin.write(img.tobytes())
+        else:
+            write_png(f"{folder}/{counter[0]:06d}.png", img)
+        counter[0] += 1
+    # A gap in the sensor frame numbers (8 bit counter, 1..255 or 0..255) repeats the previous frame.
+    repeats, prev = [0] * len(index), None
+    for i, (number, _) in enumerate(index):
+        if prev is not None:
+            gap = 1 if (prev == 255 and number == 1) else (number - prev) % 256
+            repeats[i] = gap - 1 if 2 <= gap <= 16 else 0
+        prev = number
+    pool, batch, last = ThreadPoolExecutor(args.jobs), args.jobs * 2, None
+    t0 = time.time()
+    try:
+        for start in range(0, len(index), batch):
+            ids = list(range(start, min(start + batch, len(index))))
+            for i, img in zip(ids, pool.map(work, ids)):
+                for _ in range(repeats[i]):
+                    emit(last)
+                emit(img)
+                last = img
+            print(f"\r{counter[0]} frames", end="", flush=True)
+    finally:
+        pool.shutdown()
+        os.close(fd)
+        if proc is not None:
+            proc.stdin.close()
+            proc.wait()
+    print(f"\n{len(index)} recorded frames + {sum(repeats)} repeated = {counter[0]} frames at {fps:g} fps ({counter[0]/fps:.1f} s) in {time.time() - t0:.0f} s, "
+          f"{out_w}x{out_h}, Bayer {bayer}, gains R {gains[0]:.2f} G {gains[1]:.2f} B {gains[2]:.2f}")
+    if proc is not None and encoder is None:
+        print(f"saved {out}")
+    elif folder is not None:
+        print(f"ffmpeg not found (or --png): {counter[0]} PNG files in {folder}/. With ffmpeg: "
+              f"ffmpeg -framerate {fps:g} -i {folder}/%06d.png -c:v libx264 -crf 16 -pix_fmt yuv420p {out}")
 
 # Self test ---------------------------------------------------------------------------------------
 
@@ -1199,6 +1425,58 @@ def selftest():
     t.join(5)
     assert not t.is_alive()
     print("browser backend checks OK")
+
+    # 9. Recording: file and index, numbering, frame gaps repeated by the video step (stubs: no numpy, no ffmpeg).
+    import json, tempfile
+    with tempfile.TemporaryDirectory() as tmp:
+        settings = Settings(argparse.Namespace(bayer="RGGB", full=False, gamma=2.2, black=None, wb="gray", record=False))
+        worker   = LiveWorker(settings, width, 4, max_width=8, jobs=1, preview=False, rec_prefix=tmp + "/rec", fps=25.0)
+        settings.record = True
+        worker.start_recording()
+        worker.process(frame_stream(1, 0, n_lines=4) + frame_stream(2, 0, n_lines=4) + frame_stream(4, 0, n_lines=4) + frame_stream(5, 0, n_lines=3))
+        worker.finish_recording()
+        meta = json.load(open(tmp + "/rec_000.json"))
+        fb   = 4 * line_bytes
+        assert os.path.getsize(tmp + "/rec_000.raw10") == 3 * fb and meta["frame_bytes"] == fb and [f[0] for f in meta["frames"]] == [1, 2, 4], meta
+        assert meta["recorder_dropped"] == 0 and meta["bad_frames"] == 1 and worker.last_recording["frames"] == 3, (meta, worker.last_recording)
+        raw = open(tmp + "/rec_000.raw10", "rb").read()
+        assert raw[:line_bytes] == bytes((0*37 + i) & 0xff for i in range(line_bytes)) and raw[fb:fb + line_bytes] == raw[:line_bytes]
+        worker.start_recording()
+        assert worker.recorder.prefix == tmp + "/rec_001"                      # Next free number.
+        worker.finish_recording()
+        # A frame that does not fit in the queue is dropped and counted.
+        rec = Recorder(tmp + "/full", {"frame_bytes": 80}, queue_frames=1)
+        fr = Frame(1, 0); fr.lines = [bytes(80)]
+        for _ in range(200):
+            rec.add(fr)
+        rec.close()
+        assert rec.frames + rec.dropped == 200 and rec.bytes == 80 * rec.frames, (rec.frames, rec.dropped)
+
+        # video: 4 recorded frames numbered 1, 2, 4, 5: frame 3 is repeated; fixed gains for all frames.
+        base = tmp + "/vid"
+        open(base + ".raw10", "wb").write(b"".join(bytes([0x0a + k]) + bytes(79) for k in range(4)))
+        json.dump({"width": 16, "height": 4, "frame_bytes": 80, "bayer": "BGGR", "nominal_fps": 25.0, "frames": [[1, 0.0], [2, 0.04], [4, 0.12], [5, 0.16]]},
+                  open(base + ".json", "w"))
+        class Img:
+            shape = (2, 8, 3)
+            def __init__(self, b): self.b = b
+            def tobytes(self): return self.b
+        seen = []
+        def vdevelop(img, bayer, black, wb, gamma, full, white=None):
+            seen.append((bayer, wb, white))
+            return Img(img), {"gains": [1.0, 2.0, 3.0], "white": 7.0}
+        real = (unpack_raw10_buf, develop, downscale)
+        globals().update(unpack_raw10_buf=lambda buf, w, h: buf[:1], develop=vdevelop, downscale=lambda rgb, mw: rgb)
+        try:
+            vargs = argparse.Namespace(file=base + ".raw10", bayer="RGGB", bayer_given=False, fps=25.0, fps_given=False, wb="gray", black=50.0,
+                                       gamma=2.2, full=False, max_width=None, out="frame", png=False, jobs=2)
+            outfile = base + ".out"
+            video(vargs, encoder=[sys.executable, "-c", "import sys; open(sys.argv[1], 'wb').write(sys.stdin.buffer.read())", outfile])
+        finally:
+            globals().update(unpack_raw10_buf=real[0], develop=real[1], downscale=real[2])
+        assert open(outfile, "rb").read() == bytes([0x0a, 0x0b, 0x0b, 0x0c, 0x0d]), open(outfile, "rb").read()
+        assert all(b == "BGGR" for b, _, _ in seen) and seen[-1][1:] == ((1.0, 2.0, 3.0), 7.0), seen[-1]
+    print("recording checks OK")
     print("selftest OK")
 
 # Main --------------------------------------------------------------------------------------------
@@ -1234,12 +1512,12 @@ def report(records, statuses, stats, frame_list, elapsed=None, nbytes=None, fail
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("cmd", choices=["capture", "live", "parse", "develop", "selftest"])
-    parser.add_argument("file", nargs="?", help="Stream file (parse) or 10-bit frame .npy (develop).")
+    parser.add_argument("cmd", choices=["capture", "live", "record", "video", "parse", "develop", "selftest"])
+    parser.add_argument("file", nargs="?", help="Stream file (parse), 10-bit frame .npy (develop) or recording (video).")
     parser.add_argument("--frames",   default=1, type=int, help="Frames to keep (capture).")
     parser.add_argument("--width",    default=3840, type=int)
     parser.add_argument("--height",   default=2160, type=int)
-    parser.add_argument("--bayer",    default="RGGB", choices=["RGGB", "BGGR", "GRBG", "GBRG"], help="Colour filter order of the preview.")
+    parser.add_argument("--bayer",    default=None, choices=["RGGB", "BGGR", "GRBG", "GBRG"], help="Colour filter order of the preview (default RGGB; video: the one of the recording).")
     parser.add_argument("--full",     action="store_true", help="Full-resolution bilinear demosaic (default: half resolution, one RGB per 2x2 cell).")
     parser.add_argument("--wb",       default="gray", help="White balance: gray (gray world), none, or R,G,B gains.")
     parser.add_argument("--black",    default=50.0, type=lambda v: None if v == "auto" else float(v),
@@ -1250,14 +1528,21 @@ def main():
     parser.add_argument("--save-raw", default=None, help="Also save the received stream.")
     parser.add_argument("--require-fe", action="store_true", help="Keep only frames that have their frame end packet.")
     parser.add_argument("--queue",    default=8, type=int, help="Queued USB transfers.")
-    parser.add_argument("--max-width", default=1280, type=int, help="Widest image shown by live (decimated above, the saved frames are not).")
+    parser.add_argument("--max-width", default=None, type=int, help="Widest image of live (default 1280) or video (default: not reduced), averaged down above; saved frames are not.")
     parser.add_argument("--backend",  default="auto", choices=["auto", "http", "tk", "cv2", "mpl", "file"], help="Window of live: http (browser, default), tkinter, OpenCV, matplotlib, or PNG file.")
     parser.add_argument("--jobs",     default=3, type=int, help="Frames developed at the same time by live (numpy releases the GIL).")
     parser.add_argument("--check-crc", default=0, type=int, metavar="N", help="Compare the CRC of every N-th line with the one received (0: off, 1: all lines; 8 is cheap enough for live).")
+    parser.add_argument("--seconds",  default=10.0, type=float, help="Length of the recording (record).")
+    parser.add_argument("--fps",      default=None, type=float, help="Frame rate of the recording / video (default 25: bringup --fps 25).")
+    parser.add_argument("--rec-prefix", default="rec", help="Recordings are <prefix>_000.raw10/.json, _001...")
+    parser.add_argument("--record",   action="store_true", help="live: start recording at once (key r starts and stops it).")
+    parser.add_argument("--png",      action="store_true", help="video: write numbered PNG files instead of calling ffmpeg.")
     parser.add_argument("--port",     default=8765, type=int, help="Port of the http live view (127.0.0.1).")
     parser.add_argument("--no-browser", action="store_true", help="Do not open the browser (http live view).")
     parser.add_argument("--timeout",  default=20.0, type=float, help="Seconds.")
     args = parser.parse_args()
+    args.bayer_given, args.fps_given = args.bayer is not None, args.fps is not None
+    args.bayer, args.fps = args.bayer or "RGGB", args.fps or 25.0
 
     if args.cmd == "selftest":
         selftest()
@@ -1266,6 +1551,12 @@ def main():
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     if args.cmd == "live":
         live(args)
+        return
+    if args.cmd == "record":
+        record(args)
+        return
+    if args.cmd == "video":
+        video(args)
         return
     if args.cmd == "develop":
         import numpy as np
