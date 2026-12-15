@@ -49,7 +49,7 @@ module tb_csi2_stream;
     // Packet builder -> lanes ------------------------------------------------------------------------
     logic [7:0] ls [0:3][0:4200];
 
-    task automatic send(input logic [7:0] di, input logic [15:0] wc, input bit expect_record, input int junk = 22);
+    task automatic send(input logic [7:0] di, input logic [15:0] wc, input bit expect_record, input int junk = 22, input int cut_word = -1);
         logic [7:0] b [$];
         int n, per_lane, len, words;
         b.delete();
@@ -71,11 +71,12 @@ module tb_csi2_stream;
         end
         for (int w = 0; w < words; w++) begin
             @(posedge rx_clk);
+            if (w == cut_word) begin vld <= 4'b0000; break; end           // The hardware drops the valid flag here.
             d0 <= {ls[0][2*w+1], ls[0][2*w]}; d1 <= {ls[1][2*w+1], ls[1][2*w]};
             d2 <= {ls[2][2*w+1], ls[2][2*w]}; d3 <= {ls[3][2*w+1], ls[3][2*w]};
             vld <= 4'b1111;
         end
-        for (int k = 0; k < junk; k++) begin      // The valid flag stays up after the end of the packet.
+        for (int k = 0; k < ((cut_word >= 0) ? 0 : junk); k++) begin      // The valid flag stays up after the end of the packet.
             @(posedge rx_clk);
             d0 <= $urandom; d1 <= $urandom; d2 <= $urandom; d3 <= $urandom;
         end
@@ -85,6 +86,7 @@ module tb_csi2_stream;
 
     // Consumer: parses the records and compares them with the expectation -----------------------------
     int rec_idx = 0, rec_ok = 0;
+    bit allow_trunc = 1'b0;
     typedef enum {C_TAG, C_DATA} cstate_t;
     cstate_t cst = C_TAG;
     logic [7:0] got [$];
@@ -97,7 +99,7 @@ module tb_csi2_stream;
         if (!rrst && rd_en && rd_valid) begin
             if (rd_data[64]) begin   // Tag word.
                 check(rd_data[31:0] == 32'h32495343, "tag magic");
-                check(cst == C_TAG, "tag where data was expected");
+                check(cst == C_TAG || allow_trunc, "tag where data was expected");
                 got_n      = rd_data[47:32];
                 got_lost   = rd_data[63:48];
                 words_left = (got_n + 7) / 8;
@@ -177,6 +179,19 @@ module tb_csi2_stream;
             check(rec_idx == 2 && rec_ok == 2, $sformatf("after the overflow: %0d/%0d records ok", rec_ok, rec_idx));
             check(got_lost == lost_before, $sformatf("tag carries the loss counter: %0d vs %0d", got_lost, lost_before));
         end
+
+        // 5. The hardware drops the valid flag in the middle of a packet: counted, and where it happened is reported.
+        clr_toggle = ~clr_toggle; repeat (6) @(posedge rx_clk);
+        allow_trunc = 1'b1;
+        send(8'h2b, 16'd1200, 0, 22, 100);
+        repeat (500) @(posedge clk);
+        check(field(64, 16) == 1, $sformatf("shorts = 1, got %0d", field(64, 16)));
+        check(field(161, 14) >= 98 && field(161, 14) <= 101, $sformatf("cut at word ~100, got %0d", field(161, 14)));
+        check(field(175, 6) == 6'h2b, $sformatf("cut data type 0x2b, got %0x", field(175, 6)));
+        check(field(181, 4) == 4'b0000, $sformatf("lane valid flags at the cut, got %b", field(181, 4)));
+        send(8'h01, 16'd1, 0);                      // The converter is usable again.
+        repeat (500) @(posedge clk);
+        check(field(0, 32) == 1 && field(64, 16) == 1, $sformatf("next packet converted: ok %0d shorts %0d", field(0, 32), field(64, 16)));
 
         if (errors == 0) $display("PASS: tb_csi2_stream");
         else             $display("FAILED: %0d errors", errors);

@@ -69,6 +69,10 @@ module csi2_stream #(
     // Counters.
     logic [31:0] pkts_ok = '0, words = '0;
     logic [15:0] drops = '0, truncs = '0, shorts = '0, bad_sync = '0, bad_hdr = '0, fifo_hi = '0;
+    logic [5:0]  cur_dt = '0;           // Data type of the packet being converted.
+    logic [13:0] cut_j = '0;            // Last cut by the hardware: word index reached,
+    logic [5:0]  cut_dt = '0;           // data type,
+    logic [3:0]  cut_vld = '0;          // and valid flags of the lanes when it happened.
     wire  [15:0] lost = drops + truncs + shorts;
 
     // Header decoding (beat 0).
@@ -125,6 +129,7 @@ module csi2_stream #(
                             fifo_wr_data <= {6'd0, 1'b0, 1'b1, lost, n_all[15:0], MAGIC};
                             words        <= words + 32'd1;
                             n_bytes      <= n_all[15:0];
+                            cur_dt       <= di[5:0];
                             last_j       <= words_m1;
                             tail         <= tail_n;
                             j            <= 14'd0;
@@ -140,8 +145,11 @@ module csi2_stream #(
 
                 S_RUN: begin
                     if (!all_vld) begin                        // Cut short by the hardware: leave it.
-                        shorts <= shorts + 16'd1;
-                        state  <= S_SKIP;
+                        shorts  <= shorts + 16'd1;
+                        cut_j   <= j;
+                        cut_dt  <= cur_dt;
+                        cut_vld <= qv;
+                        state   <= S_SKIP;
                     end else if (!can_write) begin
                         truncs <= truncs + 16'd1;
                         state  <= S_SKIP;
@@ -186,7 +194,7 @@ module csi2_stream #(
 
         if (clr) begin
             pkts_ok <= '0; words <= '0; drops <= '0; truncs <= '0; shorts <= '0; bad_sync <= '0;
-            bad_hdr <= '0; fifo_hi <= '0;
+            bad_hdr <= '0; fifo_hi <= '0; cut_j <= '0; cut_dt <= '0; cut_vld <= '0;
         end
     end
 
@@ -195,6 +203,7 @@ module csi2_stream #(
     //   [95:80]   bad_sync    first beat without 0xB8. [111:96] bad_hdr    impossible length.
     //   [127:112] fifo_hi     highest FIFO use.       [159:128] words      words written.
     //   [160]     enabled (as seen in rx_clk).
-    assign sstat = {31'd0, en_r, words, fifo_hi, bad_hdr, bad_sync, shorts, truncs, drops, pkts_ok};
+    //   [184:161] last cut by the hardware: {valid flags of the lanes [23:20], data type [19:14], word index [13:0]}.
+    assign sstat = {7'd0, cut_vld, cut_dt, cut_j, en_r, words, fifo_hi, bad_hdr, bad_sync, shorts, truncs, drops, pkts_ok};
 
 endmodule

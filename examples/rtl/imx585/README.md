@@ -59,7 +59,7 @@ Idle lanes: with the sensor in standby its MIPI outputs are tri-stated and the l
 `LP-00` (not `LP-11`); `LP-11` appears when the stream is on, between packets.
 
 Drain: when a lane returns to LP-11 the termination is removed at once, but the receiver reset is
-only asserted `drain` cycles later (default 100 cycles of 200 MHz, `usb3_camera.py drain N`).
+only asserted `drain` cycles later (default 200 cycles of 200 MHz, `usb3_camera.py drain N`).
 Measured on hardware (4K RAW10, 720 Mbps/lane, burst beats of a RAW10 line):
 
 | drain | burst beats | FS / FE |
@@ -129,6 +129,14 @@ and increase it: 30 fps is 315 MB/s, 20 % below what the USB link was measured t
 is kept only when it has all its 2160 lines and the loss counter did not move between its frame
 start and its frame end. Preview: half-resolution colour PNG (one RGB per 2x2 Bayer cell), the
 Bayer data as a gray PNG and the 10-bit pixels as `.npy`.
+
+First image-stream run on hardware (5 fps, 52 MB/s): 43 MB received in 0.82 s, no packet dropped or
+cut by a full FIFO (high-water mark 4 words), but about one packet per frame was cut by the hardware
+(`hw-cut` counter, valid flag of the hard block dropping in the middle of a packet) and every frame was
+rejected. The status record now reports where it happens (data type, word index, lane valid flags).
+Candidates fixed or checked: a drain of 100 cycles left about 9 beats of margin after the packet tail
+(now 200), and the receiver reset was re-asserted by a lane starting late (now released once and not
+asserted again until every lane is idle).
 
 ## Host
 

@@ -16,7 +16,8 @@
 //             [5] D-PHY byte clock alive [6] mDRP present [7] mDRP status valid
 //         [15:8] last I2C read data, [23:16] last mDRP read data, [39:24] I2C NACK count,
 //         [49:40] init ROM index, [57:50] lane settle
-//     w2,w3  lanes {ck, d3, d2, d1, d0}: 19 bits each = {bursts[15:0], active, lp_p, lp_n}
+//     w2,w3  lanes {ck, d3, d2, d1, d0}: 19 bits each = {bursts[15:0], active, lp_p, lp_n};
+//            w3[63:40]: last packet cut by the hardware {lane valid flags, data type, word index}
 //     w4  mDRP status registers 0x5e [7:0], 0x5f [15:8], 0x60 [23:16] (last poll),
 //         the same OR-ed since the last clear [55:32] (sticky: aligned at least once, errors)
 //     w5..w9 CSI-2 probe counters (see csi2_probe.sv, 288 bits)
@@ -255,8 +256,15 @@ module camera_core #(
     // released its own, held while no data lane is.
     wire [3:0] dl_active = lane_busy[3:0];
     wire [3:0] dl_drst_n = drst_n[3:0];
-    always_ff @(posedge clk_fast)
-        rx_drst_n <= (|dl_active) & (&(dl_drst_n | ~dl_active));   // dl_active: lanes not idle.
+    // (dl_active: lanes not idle.) The reset is released when every busy lane released its own, and it is
+    // not asserted again while a lane is busy: a lane that starts a few hundred ns after the others must not
+    // reset the packet already flowing on them.
+    always_ff @(posedge clk_fast) begin
+        if (!(|dl_active))
+            rx_drst_n <= 1'b0;
+        else if (&(dl_drst_n | ~dl_active))
+            rx_drst_n <= 1'b1;
+    end
 
     logic [95:0] lanes_fast;
     always_comb begin
@@ -341,7 +349,7 @@ module camera_core #(
             last_op      <= 8'd0;
             clr_toggle   <= 1'b0;
             settle_sys   <= 8'd20;
-            drain_sys    <= 8'd100;
+            drain_sys    <= 8'd200;
             last_nack    <= 1'b0;
             last_i2c_rd  <= 8'd0;
             stream_en    <= 1'b0;
@@ -430,7 +438,7 @@ module camera_core #(
             4'd0:    word = {rec_seq, 32'h314d4143};
             4'd1:    word = w1;
             4'd2:    word = lanes_sys[63:0];
-            4'd3:    word = {32'd0, lanes_sys[95:64]};
+            4'd3:    word = {8'd0, sstat_sys[184:161], lanes_sys[95:64]};       // last hardware cut: {valid flags, data type, word index}
             4'd4:    word = {8'd0, mdrp_or[2], mdrp_or[1], mdrp_or[0], 8'd0, mdrp_st[2], mdrp_st[1], mdrp_st[0]};
             4'd5:    word = stat_sys[63:0];
             4'd6:    word = stat_sys[127:64];
@@ -448,11 +456,13 @@ module camera_core #(
     end
 
     // Bulk IN: status records and image records, one 64-bit word per clock.
-    //   - stream off: a status record is one USB packet of 128 bytes (tx_last on its last word);
-    //   - stream on: USB packets of 128 words (1024 bytes), a status record is only inserted
-    //     between two image records (in_rec low, or the head of the FIFO is a tag word) and is
-    //     followed by filler words (PAD_WORD) up to the end of the USB packet, so that it reaches the
-    //     host even when no image data follows;
+    //   - stream off (and no USB packet in progress): a status record is one USB packet of 128 bytes;
+    //   - stream on: USB packets of 128 words (1024 bytes); a status record is only inserted between
+    //     image records (in_rec low, or the head of the FIFO is a tag word) and is followed by filler words
+    //     (PAD_WORD) up to the end of the USB packet, so that it reaches the host even when no image data
+    //     follows;
+    //   - when the stream is switched off in the middle of a USB packet the packet is completed with filler
+    //     words (a status record read afterwards would otherwise be glued to the tail of the stream);
     //   - the FIFO is flushed when the stream is switched on or off (command 0x30).
     localparam [63:0] PAD_WORD = {32'd0, 32'h21444150};    // "PAD!".
 
@@ -460,6 +470,7 @@ module camera_core #(
     logic        pad_active;      // Filler words up to the end of the USB packet.
     logic [6:0]  usb_words;       // Words sent in the current USB packet.
     logic [31:0] sent_words;
+    wire         cnt_mode   = stream_en | pad_active | (usb_words != 7'd0);   // Words are counted into 1024-byte packets.
     wire         head_tag   = img_valid & img_data[64];
     wire         can_status = rec_pend & ~sending & ~pad_active & (~in_rec | head_tag | (~img_valid & ~stream_en));
     wire         img_ok     = stream_en & img_valid & ~sending & ~pad_active & ~can_status;   // Not on the cycle the status record is granted.
@@ -469,7 +480,7 @@ module camera_core #(
     assign tx_valid  = sending | pad_active | img_ok;
     assign tx_data   = sending ? word : (pad_active ? PAD_WORD : img_data[63:0]);
     assign tx_be     = {(DW/8){1'b1}};
-    assign tx_last   = stream_en ? (usb_words == 7'd127) : (sending & (widx == 4'd15));
+    assign tx_last   = cnt_mode ? (usb_words == 7'd127) : (sending & (widx == 4'd15));
 
     always_ff @(posedge clk) begin
         if (rec_req) rec_pend <= 1'b1;
@@ -484,8 +495,9 @@ module camera_core #(
             sent_words <= 32'd0;
         end else begin
             if (flush_req) begin
-                in_rec    <= 1'b0;
-                usb_words <= 7'd0;
+                in_rec <= 1'b0;
+                if (!stream_en && usb_words != 7'd0 && !sending)    // Stream switched off in a USB packet.
+                    pad_active <= 1'b1;
             end
             if (can_status) begin
                 sending  <= 1'b1;
@@ -494,13 +506,13 @@ module camera_core #(
             end
             if (tx_valid && tx_ready) begin
                 sent_words <= sent_words + 32'd1;
-                usb_words  <= stream_en ? usb_words + 7'd1 : 7'd0;       // Wraps at 128 words = 1024 bytes.
+                usb_words  <= cnt_mode ? usb_words + 7'd1 : 7'd0;           // Wraps at 128 words = 1024 bytes.
                 if (sending) begin
                     widx <= widx + 4'd1;
                     if (widx == 4'd15) begin
-                        sending <= 1'b0;
-                        rec_seq <= rec_seq + 32'd1;
-                        pad_active <= stream_en && (usb_words != 7'd127);    // 127: the last word of the record ends the USB packet.
+                        sending    <= 1'b0;
+                        rec_seq    <= rec_seq + 32'd1;
+                        pad_active <= cnt_mode && (usb_words != 7'd127);    // 127: the last word of the record ends the USB packet.
                     end
                 end else if (pad_active) begin
                     if (usb_words == 7'd127) pad_active <= 1'b0;

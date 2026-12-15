@@ -119,8 +119,8 @@ module tb_camera_core;
         lp_n = lp_n & ~lanes;
     endtask
 
-    task automatic lane_eot(input [4:0] lanes);    // LP-11, long enough for the default drain (500ns).
-        lp_p = lp_p | lanes; lp_n = lp_n | lanes; #700;
+    task automatic lane_eot(input [4:0] lanes);    // LP-11, long enough for the default drain (1us).
+        lp_p = lp_p | lanes; lp_n = lp_n | lanes; #1300;
     endtask
 
     function automatic logic [7:0] ecc_dummy(input logic [7:0] di, input logic [15:0] wc);
@@ -217,6 +217,10 @@ module tb_camera_core;
         end
     end
 
+    // Receiver reset monitor.
+    logic mon_en = 1'b0, drst_fell = 1'b0;
+    always @(negedge rx_drst_n) if (mon_en) drst_fell = 1'b1;
+
     // Fields of the record.
     function automatic [15:0] lane_bursts(input int l);
         logic [95:0] v;
@@ -250,7 +254,7 @@ module tb_camera_core;
         wait_idle(40_000);
         get_record();
         check(rec[1][2] && !rec[1][3], "init done, no NACK");
-        check(rec[11][47:40] == 8'd100, $sformatf("default drain 100, got %0d", rec[11][47:40]));
+        check(rec[11][47:40] == 8'd200, $sformatf("default drain 200, got %0d", rec[11][47:40]));
         check(sensor.log_n == 279, $sformatf("sensor got %0d writes", sensor.log_n));
         host_cmd(8'h04, 0, 0, 0);
         wait_idle(1_000);
@@ -424,6 +428,42 @@ module tb_camera_core;
             check(stream_words.size() == 1 + (64 + 6 + 7) / 8, $sformatf("only the new record: %0d words", stream_words.size()));
             check(stream_words.size() > 0 && stream_words[0][31:0] == 32'h32495343 && stream_words[0][47:32] == 16'd70, "new record tag");
         end
+
+        host_cmd(8'h30, 0, 0, 16'd0);                      // Off: completes the USB packet scenario 10 left open.
+        wait_idle(20);
+
+        // 11. Stream switched off in the middle of a USB packet: completed with filler words, and a status record
+        // read afterwards is a clean 128-byte record (it used to be glued to the tail of the stream).
+        stream_words.delete(); sent_pkts.delete(); usb_pkt_words = 0; usb_pkt_errors = 0; p_ready = 100;
+        rec_collect = 1'b1;
+        host_cmd(8'h30, 0, 0, 16'd1);
+        wait_idle(2);
+        packet_hw(8'h2b, 16'd4800, 4800);                 // Tag + 601 words = 602 words: 4 words into a USB packet of 128.
+        wait_idle(40);
+        check(stream_words.size() == 602, $sformatf("one 4K line = 602 words, got %0d", stream_words.size()));
+        host_cmd(8'h30, 0, 0, 16'd0);
+        wait_idle(20);
+        check(stream_words.size() == 640, $sformatf("completed to 5 USB packets of 128 words: %0d", stream_words.size()));
+        check(usb_pkt_errors == 0, "tx_last on the completed packet");
+        check(stream_words[639] == 64'h0000000021444150, "filler at the end");
+        rec_collect = 1'b0;
+        get_record();
+        check(rec[0][31:0] == 32'h314d4143, $sformatf("status record is clean after the stream: %08x", rec[0][31:0]));
+
+        // 12. A lane that starts late does not reset the packet flowing on the other lanes.
+        host_cmd(8'h14, 0, 0, 16'd200);
+        lane_sot(5'b00111);                               // Lanes 0..2 start.
+        #30;
+        check(hsrx_odten[0] && !rx_drst_n, "terminated but still in reset during the settle time");
+        wait (rx_drst_n);
+        #100;
+        drst_fell = 1'b0; mon_en = 1'b1;
+        lane_sot(5'b01000);                               // Lane 3, 300+ns later.
+        #200;
+        mon_en = 1'b0;
+        check(!drst_fell, "the receiver reset was asserted again by the late lane");
+        check(rx_drst_n && hsrx_odten[3], "late lane terminated, receiver still released");
+        lane_eot(5'b01111);
 
         if (errors == 0) $display("PASS: tb_camera_core");
         else             $display("FAILED: %0d errors", errors);
