@@ -138,6 +138,16 @@ Candidates fixed or checked: a drain of 100 cycles left about 9 beats of margin 
 (now 200), and the receiver reset was re-asserted by a lane starting late (now released once and not
 asserted again until every lane is idle).
 
+Second run (build with drain 200 and the reset kept released while a lane is busy): no packet cut
+any more (hw-cut 0, 0 incomplete packets, skew 0), but the frame end packets are gone (FS counted, FE
+0, in the probe too). The hard block needs a reset at the start of each burst to find the 0xB8 sync
+byte again, and the frame end follows the last line so closely that it arrives while the tail of the
+line is still draining (about 300 ns after its LP-11): resetting for it cuts the tail of the last line
+(first run: one cut per frame), not resetting loses it. The line data is intact now, so the capture
+tool ends a frame at the next frame start when the frame end is missing (loss counter and line count
+checked, `--require-fe` to refuse). Possible later: a shorter pipeline (lane alignment off) or
+measuring the gap between the last line and the frame end.
+
 ## Host
 
 `bench/usb3_camera.py` (commands, decoded status) and `bench/usb3_camera_capture.py` (image stream,

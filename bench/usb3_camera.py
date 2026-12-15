@@ -139,8 +139,8 @@ def header(words):
 def rx_clk_mhz(prev, cur):
     """Byte clock estimate from two records (valid if the clock ran the whole interval)."""
     dsys = cur["sys_cycles"] - prev["sys_cycles"]
-    drx  = (cur["rx_cycles"] - prev["rx_cycles"]) & 0xffffffff
-    if dsys <= 0:
+    drx  = cur["rx_cycles"] - prev["rx_cycles"]
+    if dsys <= 0 or drx < 0:                  # (The counters were cleared in between.)
         return None
     return drx/dsys * cur["sys_clk"]/1e6
 

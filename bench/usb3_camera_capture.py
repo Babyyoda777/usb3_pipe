@@ -121,18 +121,34 @@ def parse(buf):
 class Frame:
     def __init__(self, number, lost0):
         self.number, self.lost0, self.lines, self.ob = number, lost0, [], 0
-        self.ok, self.lost1, self.problem = True, lost0, ""
+        self.ok, self.lost1, self.problem, self.fe_seen = True, lost0, "", False
 
-def frames(records, width=3840, height=2160, bits=10):
-    """Frames from the records: yields Frame (ok False with `problem` when something is missing)."""
+def frames(records, width=3840, height=2160, bits=10, require_fe=False):
+    """Frames from the records: yields Frame (ok False with `problem` when something is missing).
+
+    A frame ends with its frame end packet, or, when that one is missing, with the next frame start: the
+    hard D-PHY block needs a reset at the start of each burst to find the sync byte again, and the frame end
+    follows the last line so closely that it can be swallowed (frame.fe_seen False). The frame is kept when
+    all its lines are there and the device loss counter did not move between its start and the next marker
+    (require_fe: only frames with a frame end packet)."""
     line_bytes = width * bits // 8
     cur = None
+
+    def finish(frame, lost, fe):
+        frame.lost1, frame.fe_seen = lost, fe
+        if lost != frame.lost0:
+            frame.ok, frame.problem = False, frame.problem or f"{(lost - frame.lost0) & 0xffff} packets lost"
+        if len(frame.lines) != height:
+            frame.ok, frame.problem = False, frame.problem or f"{len(frame.lines)} lines of {height}"
+        if require_fe and not fe:
+            frame.ok, frame.problem = False, frame.problem or "no frame end"
+        return frame
+
     for r in records:
         dt = r.dt
         if dt == DT_FS:
             if cur is not None:
-                cur.ok, cur.problem = False, "no frame end"
-                yield cur
+                yield finish(cur, r.lost, False)
             cur = Frame(r.wc if r.wc is not None else 0, r.lost)
         elif cur is None:
             continue
@@ -146,12 +162,7 @@ def frames(records, width=3840, height=2160, bits=10):
         elif dt == DT_OB:
             cur.ob += 1
         elif dt == DT_FE:
-            cur.lost1 = r.lost
-            if cur.lost1 != cur.lost0:
-                cur.ok, cur.problem = False, cur.problem or f"{(cur.lost1 - cur.lost0) & 0xffff} packets lost"
-            if len(cur.lines) != height:
-                cur.ok, cur.problem = False, cur.problem or f"{len(cur.lines)} lines of {height}"
-            yield cur
+            yield finish(cur, r.lost, True)
             cur = None
 
 # RAW10 -------------------------------------------------------------------------------------------
@@ -307,6 +318,19 @@ def selftest():
     rest = stream[used:]
     assert parse(rest)[0][0].dt == DT_FE
 
+    # 2b. Frame end packets swallowed by the hard block: the next frame start ends the frame.
+    def frame_no_fe(num, lost, n_lines=height):
+        return frame_stream(num, lost, n_lines)[:-len(_record(DT_FE, num, lost, short=True))]
+    nofe = frame_no_fe(10, 0) + frame_no_fe(11, 0) + frame_no_fe(12, 0)
+    fl = list(frames(parse(nofe)[0], width, height))
+    assert len(fl) == 2 and all(f.ok and not f.fe_seen for f in fl) and [f.number for f in fl] == [10, 11], [(f.ok, f.problem) for f in fl]
+    assert not any(f.ok for f in frames(parse(nofe)[0], width, height, require_fe=True))
+    lossy = frame_no_fe(13, 0) + frame_no_fe(14, 1)                      # Loss counter moved: frame 13 rejected.
+    fl = list(frames(parse(lossy + _record(DT_FS, 15, 1, short=True))[0], width, height))
+    assert len(fl) == 2 and not fl[0].ok and "lost" in fl[0].problem and fl[1].ok, [(f.ok, f.problem) for f in fl]
+    fl = list(frames(parse(frame_no_fe(16, 0, n_lines=height - 1) + _record(DT_FS, 17, 0, short=True))[0], width, height))
+    assert len(fl) == 1 and not fl[0].ok and "lines" in fl[0].problem, [(f.ok, f.problem) for f in fl]
+
     # 3. A packet lost between FS and FE (loss counter increases): frame rejected, the next one is fine.
     bad = frame_stream(3, 0, damage=1) + frame_stream(4, 1)
     fl = list(frames(parse(bad)[0], width, height))
@@ -377,7 +401,10 @@ def report(records, statuses, stats, frame_list, elapsed=None, nbytes=None, fail
         print(f"  incomplete packet #{i}: DT {dt(r.dt)} announced {r.n} bytes, {len(r.data)} arrived "
               f"({len(r.data)//8} of {(r.n + 7)//8} words), after DT {dt(prev)}")
     good = [f for f in frame_list if f.ok]
-    print(f"{len(frame_list)} frames seen, {len(good)} complete" + "".join(f"\n  frame {f.number}: {f.problem}" for f in frame_list if not f.ok))
+    no_fe = sum(not f.fe_seen for f in good)
+    print(f"{len(frame_list)} frames seen, {len(good)} complete"
+          + (f" ({no_fe} without a frame end packet: ended by the next frame start)" if no_fe else "")
+          + "".join(f"\n  frame {f.number}: {f.problem}" for f in frame_list if not f.ok))
     if statuses:
         from usb3_camera import decode, show
         show(decode(statuses[-1]))
@@ -392,6 +419,7 @@ def main():
     parser.add_argument("--bayer",    default="RGGB", choices=["RGGB", "BGGR", "GRBG", "GBRG"], help="Colour filter order of the preview.")
     parser.add_argument("--out",      default="frame", help="Output prefix (frame_000.png/_raw.png/.npy).")
     parser.add_argument("--save-raw", default=None, help="Also save the received stream.")
+    parser.add_argument("--require-fe", action="store_true", help="Keep only frames that have their frame end packet.")
     parser.add_argument("--queue",    default=8, type=int, help="Queued USB transfers.")
     parser.add_argument("--timeout",  default=20.0, type=float, help="Seconds.")
     args = parser.parse_args()
@@ -410,7 +438,7 @@ def main():
         data, elapsed, failures = open(args.file, "rb").read(), None, 0
 
     records, statuses, used, stats = parse(data)
-    frame_list = list(frames(records, args.width, args.height))
+    frame_list = list(frames(records, args.width, args.height, require_fe=args.require_fe))
     report(records, statuses, stats, frame_list, elapsed, len(data), failures)
     kept = 0
     for f in frame_list:
