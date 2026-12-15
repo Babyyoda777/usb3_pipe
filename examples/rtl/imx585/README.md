@@ -151,7 +151,17 @@ resolution (slow), `s` save the frame (`frame_live_000.png/.npy`), `q` quit; in 
 are typed in the page. The default view is a browser page served by the script (standard library only,
 the page long-polls the newest image as PNG); `--backend tk|cv2|mpl` opens a window instead when the
 module is installed (the OSS CAD Suite Python has none of them), `--backend file` writes `frame_live.png`.
-The preview is limited by the host: the half-resolution development of a 4K frame takes a fraction of a second in numpy.
+The preview is limited by the host: a half-resolution development of a 4K frame takes tens of
+milliseconds in numpy, more than the frame period of a fast camera, so `--jobs` (default 3) frames are
+developed at the same time and shown in order (numpy releases the GIL in its array operations); the
+displayed image is the block average of the developed one (`--max-width`), not every n-th pixel, so
+it is not noisier than the developed frame. The statistics line shows the camera rate, the shown
+rate, the development time per frame and the peak signal in counts (10-bit, black subtracted, after
+the white balance gains: the preview stretches it to full scale, so a dark scene shows its noise).
+`--check-crc N` compares the CRC-16 of every N-th line (`capture` and `live`) with the one sent by the
+sensor: a wrong CRC means that the data was corrupted on the way (link or FPGA), no error means
+that the noise comes from the sensor and its settings (the init sequence leaves the gain at 0, low
+conversion gain, 10-bit conversion, exposure 1000 lines).
 
 First image-stream run on hardware (5 fps, 52 MB/s): 43 MB received in 0.82 s, no packet dropped or
 cut by a full FIFO (high-water mark 4 words), but about one packet per frame was cut by the hardware

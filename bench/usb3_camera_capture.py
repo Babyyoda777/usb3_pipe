@@ -26,7 +26,11 @@ in a browser page (http://127.0.0.1:8765, standard library only; `--backend tk|c
 `--backend file` writes a PNG): the preview
 skips frames when it is slower than the camera, the USB reading never waits for it. Keys: b next Bayer
 order (to find the right one), l lock the white balance and exposure, f full resolution (slow), s save
-the frame (frame_live_000.png/.npy), q quit.
+the frame (frame_live_000.png/.npy), q quit. The statistics line shows the camera and preview frame
+rates, the development time per frame (`--jobs` frames are developed at the same time) and the peak
+signal (a few hundred counts of 1023 or less: dark scene, the preview stretches and amplifies the noise).
+`--check-crc N` compares the CRC of every N-th line with the one the sensor sent: a mismatch means
+corrupted data on the way (a CRC error count of 0 means the noise is the sensor's, not the link's).
 
 A frame is kept when it has all its lines and no packet was lost between its frame start and its
 frame end (the "lost" counter of the tags); the device has no frame memory, so when the host does not
@@ -127,9 +131,18 @@ def parse(buf):
             o = p
     return records, statuses, o, stats
 
+_REV8 = bytes(int(f"{i:08b}"[::-1], 2) for i in range(256))
+
+def csi2_crc16(data):
+    """CSI-2 long packet CRC: x^16 + x^12 + x^5 + 1, initial value 0xFFFF, bits taken least significant first,
+    no final inversion (CRC-16/MCRF4XX; check value of b"123456789": 0x6f91). Sent low byte first after the payload."""
+    import binascii
+    return int(f"{binascii.crc_hqx(data.translate(_REV8), 0xFFFF):016b}"[::-1], 2)
+
 class Frame:
     def __init__(self, number, lost0):
         self.number, self.lost0, self.lines, self.ob = number, lost0, [], 0
+        self.crc_checked, self.crc_bad = 0, 0    # Lines whose CRC was checked / did not match (check_crc).
         self.ob_lines = []                 # Payload of the optical black lines (data type 0x37).
         self.ok, self.lost1, self.problem, self.fe_seen = True, lost0, "", False
 
@@ -141,9 +154,10 @@ class FrameBuilder:
     follows the last line so closely that it can be swallowed (frame.fe_seen False). The frame is kept when
     all its lines are there and the device loss counter did not move between its start and the next marker
     (require_fe: only frames with a frame end packet). A finished Frame has ok False with `problem` when
-    something is missing."""
-    def __init__(self, width=3840, height=2160, bits=10, require_fe=False):
-        self.height, self.line_bytes, self.require_fe = height, width * bits // 8, require_fe
+    something is missing. check_crc N: the CRC of every N-th line is compared with the one received
+    (frame.crc_checked / frame.crc_bad): a wrong CRC means that the data was corrupted on the way."""
+    def __init__(self, width=3840, height=2160, bits=10, require_fe=False, check_crc=0):
+        self.height, self.line_bytes, self.require_fe, self.check_crc = height, width * bits // 8, require_fe, check_crc
         self.cur = None
 
     def finish(self, frame, lost, fe):
@@ -170,6 +184,10 @@ class FrameBuilder:
                 cur.problem = cur.problem or (f"damaged line {len(cur.lines)}: {len(r.data)} of {r.n} bytes arrived"
                                               f" (word count {r.wc}, expected {self.line_bytes})")
             else:
+                if self.check_crc and len(cur.lines) % self.check_crc == 0:      # Every check_crc-th line.
+                    cur.crc_checked += 1
+                    if csi2_crc16(r.data[4:4 + r.wc]) != int.from_bytes(r.data[4 + r.wc:], "little"):
+                        cur.crc_bad += 1
                 cur.lines.append(r.data[4:4 + r.wc])
         elif dt == DT_OB:
             cur.ob += 1
@@ -179,9 +197,9 @@ class FrameBuilder:
             done, self.cur = self.finish(cur, r.lost, True), None
         return done
 
-def frames(records, width=3840, height=2160, bits=10, require_fe=False):
+def frames(records, width=3840, height=2160, bits=10, require_fe=False, check_crc=0):
     """Frames from the records (see FrameBuilder): yields Frame, ok False with `problem` when something is missing."""
-    builder = FrameBuilder(width, height, bits, require_fe)
+    builder = FrameBuilder(width, height, bits, require_fe, check_crc)
     for r in records:
         f = builder.feed(r)
         if f is not None:
@@ -219,8 +237,8 @@ def demosaic_half(img, bayer="RGGB"):
     rgb = np.stack([r, (g1 + g2)//2, b], axis=-1) >> 2
     return rgb.astype(np.uint8)
 
-def png_bytes(arr):
-    """8-bit grayscale (h, w) or RGB (h, w, 3) numpy array -> PNG file content."""
+def png_bytes(arr, level=3):
+    """8-bit grayscale (h, w) or RGB (h, w, 3) numpy array -> PNG file content (zlib level 1 is fastest)."""
     import numpy as np
     h, w = arr.shape[:2]
     ch   = 1 if arr.ndim == 2 else arr.shape[2]
@@ -230,7 +248,7 @@ def png_bytes(arr):
         c = struct.pack(">I", len(data)) + tag + data
         return c + struct.pack(">I", zlib.crc32(tag + data) & 0xffffffff)
     ihdr = struct.pack(">IIBBBBB", w, h, 8, 0 if ch == 1 else 2, 0, 0, 0)
-    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", zlib.compress(raw.tobytes(), 3)) + chunk(b"IEND", b"")
+    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", zlib.compress(raw.tobytes(), level)) + chunk(b"IEND", b"")
 
 def write_png(path, arr):
     """8-bit grayscale (h, w) or RGB (h, w, 3) numpy array -> PNG."""
@@ -297,13 +315,6 @@ def demosaic_bilinear(f, bayer="RGGB"):
     kg  = [[0, .25, 0], [.25, 1, .25], [0, .25, 0]]
     return np.stack([_conv3(f*mr, krb), _conv3(f*mg, kg), _conv3(f*mb, krb)], axis=-1)
 
-def demosaic_half_f(f, bayer="RGGB"):
-    """Half resolution: one RGB per 2x2 cell (green averaged), float32 (h/2, w/2, 3) (numpy)."""
-    import numpy as np
-    (ry, rx), (g1y, g1x), (g2y, g2x), (by, bx) = BAYER[bayer]
-    cell = lambda p: f[p[0]::2, p[1]::2]
-    return np.stack([cell((ry, rx)), (cell((g1y, g1x)) + cell((g2y, g2x))) / 2, cell((by, bx))], axis=-1)
-
 def estimate_black(frame, width):
     """Black level in 10-bit counts: mean of the optical black lines (data type 0x37) of the frame. None when
     they are missing or do not look like a black level."""
@@ -316,26 +327,53 @@ def estimate_black(frame, width):
 def develop(img, bayer="RGGB", black=None, wb="gray", gamma=2.2, full=False, white_pct=99.7, white=None):
     """10-bit mosaic (numpy uint16) -> (uint8 RGB image, info): black level subtracted, white balance, stretch, gamma.
     wb: "gray" (gray world), "none", or (r, g, b) gains. black: counts, or None (1st percentile of the image).
-    white: level mapped to full scale after the gains, or None (percentile white_pct of the image)."""
+    white: level mapped to full scale after the gains, or None (percentile white_pct of the image).
+    Half resolution (default) works on the four colour planes only, gamma is a lookup table: this is the
+    speed-critical part of the live view."""
     import numpy as np
-    f = img.astype(np.float32)
     if black is None:
-        black = float(np.percentile(f[::8, ::8], 1.0))
-    f = np.maximum(f - np.float32(black), 0)
-    rgb = demosaic_bilinear(f, bayer) if full else demosaic_half_f(f, bayer)
+        black = float(np.percentile(img[::8, ::8].astype(np.float32), 1.0))
+    blk = np.float32(black)
+    if full:
+        rgb = demosaic_bilinear(np.maximum(img.astype(np.float32) - blk, 0), bayer)
+    else:
+        (ry, rx), (g1y, g1x), (g2y, g2x), (by, bx) = BAYER[bayer]
+        plane = lambda p: np.maximum(img[p[0]::2, p[1]::2].astype(np.float32) - blk, 0)
+        rgb = np.empty((img.shape[0] // 2, img.shape[1] // 2, 3), dtype=np.float32)
+        rgb[..., 0] = plane((ry, rx))
+        rgb[..., 1] = plane((g1y, g1x))
+        rgb[..., 1] += plane((g2y, g2x))
+        rgb[..., 1] *= np.float32(0.5)
+        rgb[..., 2] = plane((by, bx))
     if wb == "gray":
         means = rgb[::4, ::4].reshape(-1, 3).mean(axis=0) + 1e-6
-        gains = (means[1] / means).astype(np.float32)
-        gains = np.clip(gains, 0.25, 8.0)
+        gains = np.clip((means[1] / means).astype(np.float32), 0.25, 8.0)
     elif wb == "none":
         gains = np.ones(3, dtype=np.float32)
     else:
         gains = np.array(wb, dtype=np.float32)
-    rgb = rgb * gains
+    rgb *= gains
     if white is None:
         white = float(np.percentile(rgb[::4, ::4], white_pct)) + 1e-6
-    out = np.clip(rgb / white, 0, 1) ** np.float32(1.0 / gamma)
-    return (out * 255 + 0.5).astype(np.uint8), {"black": black, "gains": [float(g) for g in gains], "white": white}
+    n   = 4095
+    lut = (np.arange(n + 1, dtype=np.float32) / n) ** np.float32(1.0 / gamma) * 255 + 0.5
+    rgb *= np.float32(n / white)
+    np.clip(rgb, 0, n, out=rgb)
+    out = lut.astype(np.uint8)[(rgb + np.float32(0.5)).astype(np.uint16)]
+    return out, {"black": black, "gains": [float(g) for g in gains], "white": white}
+
+def downscale(rgb, max_width):
+    """8-bit RGB image no wider than max_width: average of step x step blocks (numpy; edges cropped), for the live display."""
+    import numpy as np
+    step = -(-rgb.shape[1] // max_width)
+    if step <= 1:
+        return rgb
+    h, w = rgb.shape[0] // step * step, rgb.shape[1] // step * step
+    acc  = np.zeros((h // step, w // step, rgb.shape[2]), dtype=np.uint16)
+    for dy in range(step):
+        for dx in range(step):
+            acc += rgb[dy:h:step, dx:w:step]
+    return (acc // (step * step)).astype(np.uint8)
 
 def save_frame(frame, prefix, width, args):
     import numpy as np
@@ -425,22 +463,34 @@ class Settings:
 class LiveWorker:
     """Parses the byte stream chunk by chunk, builds frames, keeps the newest good one and develops it.
 
-    Only the newest frame is developed: when the preview is slower than the camera, the frames in
-    between are skipped (the USB reading is in another thread and never waits for the preview)."""
+    Developing a 4K frame takes tens of milliseconds, more than the frame period of a fast camera, so up to
+    `jobs` frames are developed at the same time (numpy releases the GIL in its array operations) and the
+    results are shown in frame order: a frame is dropped when a newer one was shown already, and when the
+    preview is slower than the camera the frames in between are skipped (the USB reading is in another
+    thread and never waits for the preview)."""
     MAX_BACKLOG = 256                                    # Chunks queued before the oldest data is dropped.
 
-    def __init__(self, settings, width=3840, height=2160, max_width=1280, require_fe=False, out="frame"):
-        self.settings, self.width, self.max_width, self.out = settings, width, max_width, out
-        self.builder = FrameBuilder(width, height, require_fe=require_fe)
+    def __init__(self, settings, width=3840, height=2160, max_width=1280, require_fe=False, out="frame", jobs=3, check_crc=0):
+        import threading
+        from concurrent.futures import ThreadPoolExecutor
+        self.settings, self.width, self.max_width, self.out, self.jobs = settings, width, max_width, out, jobs
+        self.builder = FrameBuilder(width, height, require_fe=require_fe, check_crc=check_crc)
         self.buf     = bytearray()
+        self.lock    = threading.Lock()
+        self.pool    = ThreadPoolExecutor(jobs)
+        self.stop    = None
         self.latest  = None                              # Newest good frame, not developed yet.
-        self.img, self.black, self.rgb = None, None, None  # Last frame: 10-bit mosaic, black level, developed image.
-        self.shown   = -1                                # Settings version of the last developed image.
+        self.seq     = 0                                 # Number of the last frame sent to develop.
+        self.inflight = 0
+        self.cur     = None                              # (seq, 10-bit mosaic, black level) of the newest developed frame.
+        self.pub     = (-1, -1)                          # (seq, settings version) of the image shown.
         self.info    = None
-        self.image, self.image_id = None, 0              # Image to show (decimated to max_width), counter.
+        self.rgb, self.rgb_img = None, None              # Developed image (full size) and its mosaic.
+        self.image, self.image_id = None, 0              # Image to show (averaged down to max_width), counter.
         self.saved   = 0
         self.error   = None
-        self.stats   = {"ok": 0, "bad": 0, "shown": 0, "backlog_drops": 0, "resync": 0, "problem": ""}
+        self.stats   = {"ok": 0, "bad": 0, "shown": 0, "backlog_drops": 0, "resync": 0, "problem": "",
+                        "ms": 0.0, "crc_lines": 0, "crc_bad": 0}
 
     def process(self, chunk):
         """Parses one chunk of the stream."""
@@ -452,6 +502,8 @@ class LiveWorker:
             f = self.builder.feed(r)
             if f is None:
                 continue
+            self.stats["crc_lines"] += f.crc_checked
+            self.stats["crc_bad"]   += f.crc_bad
             if f.ok:
                 self.stats["ok"] += 1
                 self.latest = f
@@ -464,46 +516,87 @@ class LiveWorker:
         self.builder.cur = None
         self.stats["backlog_drops"] += 1
 
-    def render(self):
-        """Develops the newest frame (or the last one again when the settings changed). True when the image changed."""
-        import numpy as np
-        s, new = self.settings, self.latest
-        if new is not None:
-            self.latest = None
-            self.img, self.black = unpack_raw10(new.lines, self.width), estimate_black(new, self.width)
-        elif self.img is None or s.version == self.shown:
-            return False
-        version = s.version
-        wb, white = (s.wb, None) if s.locked is None else s.locked
-        black = s.black if s.black is not None else self.black
-        rgb, self.info = develop(self.img, s.bayer, black, wb, s.gamma, s.full, white=white)
-        step = -(-rgb.shape[1] // self.max_width)
-        self.rgb, self.shown = rgb, version
-        self.image = np.ascontiguousarray(rgb[::step, ::step])
-        self.image_id += 1
-        self.stats["shown"] += 1
+    def dispatch(self):
+        """Starts developing the newest frame when a job is free, or the last frame again when the settings
+        changed and nothing else is running. Returns True when a job was started."""
+        s = self.settings
+        with self.lock:
+            if self.inflight >= self.jobs:
+                return False
+            if self.latest is not None:
+                self.seq += 1
+                job, self.latest = (self.seq, s.version, self.latest, None, None), None
+            elif self.inflight == 0 and self.cur is not None and s.version != self.pub[1]:
+                seq, img, black = self.cur
+                job = (seq, s.version, None, img, black)
+            else:
+                return False
+            self.inflight += 1
+        self.pool.submit(self.render_job, *job)
         return True
+
+    def render_job(self, seq, version, frame, img, black):
+        try:
+            t0 = time.time()
+            s = self.settings
+            if frame is not None:
+                img, black = unpack_raw10(frame.lines, self.width), estimate_black(frame, self.width)
+            wb, white = (s.wb, None) if s.locked is None else s.locked
+            rgb, info = develop(img, s.bayer, s.black if s.black is not None else black, wb, s.gamma, s.full, white=white)
+            image = downscale(rgb, self.max_width)
+            dt = time.time() - t0
+            with self.lock:
+                if self.cur is None or seq >= self.cur[0]:
+                    self.cur = (seq, img, black)
+                if (seq, version) >= self.pub:                       # Not older than what is shown.
+                    self.pub, self.info, self.rgb, self.rgb_img = (seq, version), info, rgb, img
+                    self.image = image
+                    self.image_id += 1
+                    self.stats["shown"] += 1
+                self.stats["ms"] = dt * 1000 if self.stats["ms"] == 0 else 0.9 * self.stats["ms"] + 0.1 * dt * 1000
+        except Exception:
+            import traceback
+            self.error = traceback.format_exc()
+            if self.stop is not None:
+                self.stop.set()
+        finally:
+            with self.lock:
+                self.inflight -= 1
+
+    def wait_idle(self, timeout=10.0):
+        t0 = time.time()
+        while time.time() - t0 < timeout:
+            with self.lock:
+                if self.inflight == 0:
+                    return True
+            time.sleep(0.005)
+        return False
 
     def save_current(self):
         import numpy as np
-        if self.img is None or self.rgb is None:
+        with self.lock:
+            img, rgb = self.rgb_img, self.rgb
+        if img is None or rgb is None:
             print("nothing to save yet")
             return
         prefix = f"{self.out}_live_{self.saved:03d}"
         self.saved += 1
-        np.save(f"{prefix}.npy", self.img)
-        write_png(f"{prefix}.png", self.rgb)
+        np.save(f"{prefix}.npy", img)
+        write_png(f"{prefix}.png", rgb)
         print(f"saved {prefix}.png and {prefix}.npy")
 
     def run(self, source, stop):
         import queue
+        self.stop = stop
         try:
             while not stop.is_set():
                 try:
-                    chunk = source.get(timeout=0.1)
+                    chunk = source.get(timeout=0.02)
                 except queue.Empty:
                     chunk = None
-                while chunk is not None:
+                for _ in range(16):                      # Then look at the settings and the free jobs.
+                    if chunk is None:
+                        break
                     if source.qsize() > self.MAX_BACKLOG:
                         while True:
                             try:
@@ -520,11 +613,13 @@ class LiveWorker:
                 if self.settings.save:
                     self.settings.save = False
                     self.save_current()
-                self.render()
+                self.dispatch()
         except Exception:
             import traceback
             self.error = traceback.format_exc()
             stop.set()
+        finally:
+            self.pool.shutdown(wait=True)
 
 class LiveReader:
     """Reads Bulk IN with queued asynchronous transfers and puts the chunks in a queue (own thread: all the
@@ -622,8 +717,11 @@ class LiveView:
         dt  = now - self.t
         rate, fps, shown = ((c - l) / dt for c, l in zip(cur, self.last))
         self.t, self.last = now, cur
-        line = (f"{rate/1e6:5.1f} MB/s, camera {fps:4.1f} frames/s, shown {shown:4.1f}/s, "
-                f"good {st['ok']}, bad {st['bad']}, backlog drops {st['backlog_drops']}, resyncs {st['resync']}"
+        info = self.worker.info
+        line = (f"{rate/1e6:5.1f} MB/s, camera {fps:4.1f} frames/s, shown {shown:4.1f}/s (develop {st['ms']:3.0f} ms, "
+                f"{self.worker.jobs} jobs), good {st['ok']}, bad {st['bad']}, backlog drops {st['backlog_drops']}, resyncs {st['resync']}"
+                + (f", peak signal {info['white']:.0f}/1023" if info else "")
+                + (f", CRC errors {st['crc_bad']} of {st['crc_lines']} lines" if st["crc_lines"] else "")
                 + (f", USB failures {rd.failures}" if rd.failures else ""))
         self.title = f"IMX585 live: {line}"
         print(line)
@@ -731,7 +829,7 @@ def ui_http(view, port=8765, open_browser=True, encode=None, on_ready=None):
     import threading
     import urllib.parse
     import webbrowser
-    encode = encode or png_bytes
+    encode = encode or (lambda a: png_bytes(a, 1))
     cache, lock = {"id": -1, "png": b""}, threading.Lock()
 
     class Handler(http.server.BaseHTTPRequestHandler):
@@ -815,7 +913,7 @@ def live(args):
     import numpy                                          # Fail early when it is missing.
     settings = Settings(args)
     source, stop = queue.Queue(), threading.Event()
-    worker  = LiveWorker(settings, args.width, args.height, args.max_width, args.require_fe, args.out)
+    worker  = LiveWorker(settings, args.width, args.height, args.max_width, args.require_fe, args.out, args.jobs, args.check_crc)
     reader  = LiveReader(source, queue=args.queue)
     view    = LiveView(settings, worker, reader, stop)
     backend = pick_backend(args.backend)
@@ -840,10 +938,11 @@ def live(args):
 
 # Self test ---------------------------------------------------------------------------------------
 
-def _record(dt, wc, lost, payload=None, short=False, truncate=0):
+def _record(dt, wc, lost, payload=None, short=False, truncate=0, bad_crc=False):
     di = dt
     hdr = bytes([di, wc & 0xff, wc >> 8, di ^ (wc & 0xff) ^ (wc >> 8)])
-    body = hdr if short else hdr + (payload if payload is not None else bytes(i & 0xff for i in range(wc))) + b"\xc1\xc2"
+    pl  = payload if payload is not None else bytes(i & 0xff for i in range(wc))
+    body = hdr if short else hdr + pl + (csi2_crc16(pl) ^ bad_crc).to_bytes(2, "little")
     n = len(body)
     words = (n + 7)//8
     padded = (body + b"\xee"*8)[:words*8] if n % 8 else body
@@ -988,27 +1087,81 @@ def selftest():
         os.remove("/tmp/_camera_selftest.png")
         print("numpy RAW10 / demosaic / PNG checks OK")
 
-    # 7. Live pipeline without USB: chunks of odd sizes in, newest good frame out, settings changes re-develop it.
+    # 7a. CRC of the lines: good, and a flipped bit.
+    crc_lines = b"".join(_record(DT_RAW10, line_bytes, 0, bytes((l*37 + i) & 0xff for i in range(line_bytes)), bad_crc=(l == 2)) for l in range(4))
+    fl = list(frames(parse(_record(DT_FS, 30, 0, short=True) + crc_lines + _record(DT_FS, 31, 0, short=True))[0], width, 4, check_crc=1))
+    assert fl[0].crc_checked == 4 and fl[0].crc_bad == 1 and fl[0].ok, (fl[0].crc_checked, fl[0].crc_bad)
+    fl = list(frames(parse(_record(DT_FS, 30, 0, short=True) + crc_lines + _record(DT_FS, 31, 0, short=True))[0], width, 4, check_crc=2))
+    assert fl[0].crc_checked == 2 and fl[0].crc_bad == 1, (fl[0].crc_checked, fl[0].crc_bad)      # Lines 0 and 2.
+    assert csi2_crc16(b"123456789") == 0x6f91
+    d = bytes(range(100))
+    assert csi2_crc16(d + csi2_crc16(d).to_bytes(2, "little")) == 0
+
+    # 7b. Live pipeline without USB: chunks of odd sizes in, newest good frame out.
     ns = argparse.Namespace(bayer="RGGB", full=False, gamma=2.2, black=None, wb="gray")
     settings = Settings(ns)
-    worker   = LiveWorker(settings, width, 4, max_width=8)
+    worker   = LiveWorker(settings, width, 4, max_width=8, jobs=2, check_crc=1)
     stream   = frame_stream(1, 0, n_lines=4) + frame_stream(2, 0, n_lines=4) + frame_stream(3, 0, n_lines=3)
     for i in range(0, len(stream), 37):
         worker.process(stream[i:i + 37])
     assert worker.stats["ok"] == 2 and worker.stats["bad"] == 1 and worker.latest.number == 2 and worker.stats["resync"] == 0, worker.stats
     assert "3 lines of 4" in worker.stats["problem"], worker.stats
+    assert worker.stats["crc_lines"] == 4*2 + 3 and worker.stats["crc_bad"] == 0, worker.stats
     worker.drop_backlog()
     assert worker.stats["backlog_drops"] == 1 and not worker.buf and worker.builder.cur is None
-    if have_np:
-        assert worker.render() and worker.image.shape == (2, 8, 3) and worker.image_id == 1, worker.image
-        assert not worker.render()                                        # Nothing new.
+
+    # 7c. Render pool with stubs: frames developed at the same time, an older frame finishing late is not shown,
+    # a settings change develops the last frame again (also when locked), saving works from the shown image.
+    real = (unpack_raw10, develop, downscale)
+    calls = []
+    def fake_develop(img, bayer, black, wb, gamma, full, white=None):
+        calls.append((img, bayer, white))
+        time.sleep(0.3 if img == 1 else 0)
+        return ("rgb%d" % img, {"black": 0.0, "gains": [1.0, 1.0, 1.0], "white": 99.0})
+    globals().update(unpack_raw10=lambda lines, w: lines[0][0], develop=fake_develop, downscale=lambda rgb, max_width: rgb + "!")
+    try:
+        worker = LiveWorker(settings, width, 4, max_width=8, jobs=2)
+        def frame(k):
+            f = Frame(k, 0)
+            f.lines = [bytes([k])]
+            return f
+        worker.latest = frame(1); assert worker.dispatch()
+        worker.latest = frame(2); assert worker.dispatch()
+        worker.latest = frame(3); assert not worker.dispatch()               # Two jobs running: the newest waits.
+        assert worker.wait_idle() and worker.image == "rgb2!" and worker.pub[0] == 2 and worker.image_id == 1, (worker.image, worker.pub)
+        assert worker.dispatch() and worker.wait_idle() and worker.image == "rgb3!" and worker.image_id == 2
+        assert not worker.dispatch()                                         # Nothing new, settings unchanged.
         settings.bayer = "BGGR"; settings.changed()
-        assert worker.render() and worker.image_id == 2
-        settings.locked = (tuple(worker.info["gains"]), worker.info["white"]); settings.changed()
-        assert worker.render() and worker.image_id == 3
-        print("live pipeline checks OK (parser + develop)")
+        assert worker.dispatch() and worker.wait_idle() and calls[-1][1] == "BGGR" and calls[-1][0] == 3 and worker.image_id == 3
+        settings.locked = ((1.0, 1.0, 1.0), 50.0); settings.changed()
+        assert worker.dispatch() and worker.wait_idle() and calls[-1][2] == 50.0 and worker.pub == (3, settings.version)
+        assert not worker.dispatch()
+        worker.pool.shutdown()
+    finally:
+        globals().update(unpack_raw10=real[0], develop=real[1], downscale=real[2])
+    if have_np:
+        worker = LiveWorker(settings, width, 4, max_width=8, jobs=2)
+        worker.process(frame_stream(1, 0, n_lines=4))
+        worker.process(_record(DT_FS, 2, 0, short=True))
+        assert worker.dispatch() and worker.wait_idle() and worker.error is None, worker.error
+        assert worker.image.shape == (2, 8, 3) and worker.image.dtype == np.uint8 and worker.image_id == 1, worker.image
+        settings.bayer = "BGGR"; settings.locked = None; settings.changed()
+        assert worker.dispatch() and worker.wait_idle() and worker.image_id == 2 and worker.error is None, worker.error
+        worker.pool.shutdown()
+        # Averaging blocks for the display, and the lookup-table gamma against the direct formula.
+        ramp = np.arange(4*6*3, dtype=np.uint8).reshape(4, 6, 3)
+        ds = downscale(ramp, 3)
+        assert ds.shape == (2, 3, 3) and int(ds[0, 0, 0]) == sum(int(ramp[y, x, 0]) for y in (0, 1) for x in (0, 1)) // 4
+        assert downscale(ramp, 6) is ramp
+        mosaic = (np.arange(64*64, dtype=np.uint32).reshape(64, 64) % 1024).astype(np.uint16)
+        out, info = develop(mosaic, "RGGB", 0.0, "none", 2.2, False)
+        f = mosaic.astype(np.float32)
+        ref = np.stack([f[0::2, 0::2], (f[0::2, 1::2] + f[1::2, 0::2]) / 2, f[1::2, 1::2]], axis=-1)
+        ref = np.clip(ref / info["white"], 0, 1) ** (1/2.2) * 255
+        assert np.abs(out.astype(np.float32) - ref).max() <= 2.0, np.abs(out.astype(np.float32) - ref).max()
+        print("live render checks OK (numpy: develop, downscale, pool)")
     else:
-        print("live pipeline: parser checks OK (numpy not installed: develop not checked)")
+        print("live pipeline: parser, CRC and render pool checks OK (numpy not installed: develop not checked)")
 
     # 8. Browser backend: page, long-polled image, key forwarding, quit (stub encoder, no numpy needed).
     import threading, urllib.request
@@ -1062,6 +1215,11 @@ def report(records, statuses, stats, frame_list, elapsed=None, nbytes=None, fail
     print(f"{len(frame_list)} frames seen, {len(good)} complete"
           + (f" ({no_fe} without a frame end packet: ended by the next frame start)" if no_fe else "")
           + "".join(f"\n  frame {f.number}: {f.problem}" for f in frame_list if not f.ok))
+    if any(f.crc_checked for f in frame_list):
+        checked, bad = sum(f.crc_checked for f in frame_list), sum(f.crc_bad for f in frame_list)
+        print(f"CRC: {bad} of {checked} checked lines do not match their CRC"
+              + (" (every line: the CRC definition of this script may not be the sensor's, or the whole link is bad)" if bad == checked else "")
+              + "".join(f"\n  frame {f.number}: {f.crc_bad} of {f.crc_checked}" for f in frame_list if f.crc_bad)[:600])
     if statuses:
         from usb3_camera import decode, show
         show(decode(statuses[-1]))
@@ -1084,6 +1242,8 @@ def main():
     parser.add_argument("--queue",    default=8, type=int, help="Queued USB transfers.")
     parser.add_argument("--max-width", default=1280, type=int, help="Widest image shown by live (decimated above, the saved frames are not).")
     parser.add_argument("--backend",  default="auto", choices=["auto", "http", "tk", "cv2", "mpl", "file"], help="Window of live: http (browser, default), tkinter, OpenCV, matplotlib, or PNG file.")
+    parser.add_argument("--jobs",     default=3, type=int, help="Frames developed at the same time by live (numpy releases the GIL).")
+    parser.add_argument("--check-crc", default=0, type=int, metavar="N", help="Compare the CRC of every N-th line with the one received (0: off, 1: all lines; 8 is cheap enough for live).")
     parser.add_argument("--port",     default=8765, type=int, help="Port of the http live view (127.0.0.1).")
     parser.add_argument("--no-browser", action="store_true", help="Do not open the browser (http live view).")
     parser.add_argument("--timeout",  default=20.0, type=float, help="Seconds.")
@@ -1116,7 +1276,7 @@ def main():
         data, elapsed, failures = open(args.file, "rb").read(), None, 0
 
     records, statuses, used, stats = parse(data)
-    frame_list = list(frames(records, args.width, args.height, require_fe=args.require_fe))
+    frame_list = list(frames(records, args.width, args.height, require_fe=args.require_fe, check_crc=args.check_crc))
     report(records, statuses, stats, frame_list, elapsed, len(data), failures)
     kept = 0
     for f in frame_list:
