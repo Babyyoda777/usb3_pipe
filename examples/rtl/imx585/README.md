@@ -130,7 +130,7 @@ is kept only when it has all its 2160 lines and the loss counter did not move be
 start and its frame end. Preview: colour PNG (black level from the optical black lines, gray-world white balance,
 gamma; half resolution, one RGB per 2x2 Bayer cell, or `--full` bilinear), the Bayer data as a gray
 PNG and the 10-bit pixels as `.npy` (`usb3_camera_capture.py develop frame_000.npy --full --bayer BGGR
---wb 2.0,1.0,1.6` renders it again). A raw sensor looks green without white balance: the green pixels are
+--wb 2.0,1.0,1.6` renders it again). The black level defaults to 50 counts (`--black auto`: mean of the optical black lines; the statistics line of `live` shows both): the init writes BLKLEVEL 50 and the Pi 5 tuning of this sensor has 3200 in 16-bit counts, which is 50 in 10-bit counts. A raw sensor looks green without white balance: the green pixels are
 the most sensitive.
 
 ### Live view
@@ -144,7 +144,7 @@ the most sensitive.
 One thread reads Bulk IN and never waits for the preview; a second one parses, builds frames and
 develops the newest good frame only (frames are skipped when the preview is slower than the camera;
 a backlog of more than 256 chunks of 1 MB is dropped and counted). The terminal shows once per
-second the USB rate, the camera frame rate, the preview rate and the good/bad frames. Keys: `b` next
+second the USB rate, the camera frame rate, the preview rate and the good/bad frames. Keys: `[` and `]` black level -/+1, `b` next
 Bayer order (the order of the sensor is not verified: press until the colours are right), `l` lock or
 unlock the white balance and exposure (they are computed per frame otherwise and flicker), `f` full
 resolution (slow), `s` save the frame (`frame_live_000.png/.npy`), `q` quit; in the browser page the keys

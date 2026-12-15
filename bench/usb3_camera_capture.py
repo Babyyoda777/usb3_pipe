@@ -485,6 +485,7 @@ class LiveWorker:
         self.cur     = None                              # (seq, 10-bit mosaic, black level) of the newest developed frame.
         self.pub     = (-1, -1)                          # (seq, settings version) of the image shown.
         self.info    = None
+        self.ob_black = None                             # Mean of the optical black lines of the last frame (10-bit counts).
         self.rgb, self.rgb_img = None, None              # Developed image (full size) and its mosaic.
         self.image, self.image_id = None, 0              # Image to show (averaged down to max_width), counter.
         self.saved   = 0
@@ -550,6 +551,7 @@ class LiveWorker:
                     self.cur = (seq, img, black)
                 if (seq, version) >= self.pub:                       # Not older than what is shown.
                     self.pub, self.info, self.rgb, self.rgb_img = (seq, version), info, rgb, img
+                    self.ob_black = black
                     self.image = image
                     self.image_id += 1
                     self.stats["shown"] += 1
@@ -678,7 +680,7 @@ class LiveReader:
 
 class LiveView:
     """Keys, statistics line and the display backends of the live view."""
-    HELP = "keys: q quit, b next Bayer order, l lock/unlock white balance and exposure, f full/half resolution, s save frame"
+    HELP = "keys: q quit, b next Bayer order, l lock/unlock white balance and exposure, f full/half resolution, [ ] black level -/+1, s save frame"
 
     def __init__(self, settings, worker, reader, stop):
         self.settings, self.worker, self.reader, self.stop = settings, worker, reader, stop
@@ -704,6 +706,11 @@ class LiveView:
             s.full = not s.full
             print("full resolution (slow)" if s.full else "half resolution")
             s.changed()
+        elif k in ("[", "]"):
+            cur = s.black if s.black is not None else (w.info["black"] if w.info else 50.0)
+            s.black = cur + (1 if k == "]" else -1)
+            s.changed()
+            print(f"black level {s.black:.0f}")
         elif k in ("s", "S"):
             s.save = True
 
@@ -720,7 +727,8 @@ class LiveView:
         info = self.worker.info
         line = (f"{rate/1e6:5.1f} MB/s, camera {fps:4.1f} frames/s, shown {shown:4.1f}/s (develop {st['ms']:3.0f} ms, "
                 f"{self.worker.jobs} jobs), good {st['ok']}, bad {st['bad']}, backlog drops {st['backlog_drops']}, resyncs {st['resync']}"
-                + (f", peak signal {info['white']:.0f}/1023" if info else "")
+                + (f", black {info['black']:.0f}" + (f" (optical black lines: {self.worker.ob_black:.1f})" if self.worker.ob_black is not None else "")
+                   + f", peak signal {info['white']:.0f}/1023" if info else "")
                 + (f", CRC errors {st['crc_bad']} of {st['crc_lines']} lines" if st["crc_lines"] else "")
                 + (f", USB failures {rd.failures}" if rd.failures else ""))
         self.title = f"IMX585 live: {line}"
@@ -797,7 +805,7 @@ PAGE = b"""<!doctype html><meta charset=utf-8><title>IMX585 live</title>
 img{display:block;margin:0 auto;max-width:100vw;max-height:calc(100vh - 3em)}</style>
 <div id=s>waiting for a frame...</div><img id=i>
 <script>
-const KEYS = "   keys: b Bayer order, l lock white balance/exposure, f full resolution, s save, q quit";
+const KEYS = "   keys: b Bayer order, l lock white balance/exposure, f full resolution, [ ] black level, s save, q quit";
 let n = -1;
 const wait = ms => new Promise(t => setTimeout(t, ms));
 async function loop() {
@@ -1116,7 +1124,7 @@ def selftest():
     calls = []
     def fake_develop(img, bayer, black, wb, gamma, full, white=None):
         calls.append((img, bayer, white))
-        time.sleep(0.3 if img == 1 else 0)
+        time.sleep({1: 0.4, 2: 0.15}.get(img, 0))
         return ("rgb%d" % img, {"black": 0.0, "gains": [1.0, 1.0, 1.0], "white": 99.0})
     globals().update(unpack_raw10=lambda lines, w: lines[0][0], develop=fake_develop, downscale=lambda rgb, max_width: rgb + "!")
     try:
@@ -1234,7 +1242,9 @@ def main():
     parser.add_argument("--bayer",    default="RGGB", choices=["RGGB", "BGGR", "GRBG", "GBRG"], help="Colour filter order of the preview.")
     parser.add_argument("--full",     action="store_true", help="Full-resolution bilinear demosaic (default: half resolution, one RGB per 2x2 cell).")
     parser.add_argument("--wb",       default="gray", help="White balance: gray (gray world), none, or R,G,B gains.")
-    parser.add_argument("--black",    default=None, type=float, help="Black level in 10-bit counts (default: measured on the optical black lines).")
+    parser.add_argument("--black",    default=50.0, type=lambda v: None if v == "auto" else float(v),
+                        help="Black level in 10-bit counts (default 50 = the BLKLEVEL the init writes = 3200 in 16-bit counts as in the Pi 5 tuning; "
+                             "auto: measured on the optical black lines of each frame).")
     parser.add_argument("--gamma",    default=2.2, type=float, help="Gamma of the preview.")
     parser.add_argument("--out",      default="frame", help="Output prefix (frame_000.png/_raw.png/.npy).")
     parser.add_argument("--save-raw", default=None, help="Also save the received stream.")
