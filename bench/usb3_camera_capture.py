@@ -17,6 +17,7 @@ packets; RAW10 lines are data type 0x2b, the 20 lines of data type 0x37 are opti
   ./bench/usb3_camera_capture.py capture --frames 3 # frame_000.png/.npy ... in the current directory.
   ./bench/usb3_camera_capture.py capture --frames 1 --save-raw stream.bin
   ./bench/usb3_camera_capture.py parse stream.bin   # Offline: parse a saved stream.
+  ./bench/usb3_camera_capture.py develop frame_000.npy --full --bayer BGGR   # Re-render a saved frame.
   ./bench/usb3_camera_capture.py selftest           # Parser and RAW10 unpacking checks, no hardware.
 
 A frame is kept when it has all its lines and no packet was lost between its frame start and its
@@ -121,6 +122,7 @@ def parse(buf):
 class Frame:
     def __init__(self, number, lost0):
         self.number, self.lost0, self.lines, self.ob = number, lost0, [], 0
+        self.ob_lines = []                 # Payload of the optical black lines (data type 0x37).
         self.ok, self.lost1, self.problem, self.fe_seen = True, lost0, "", False
 
 def frames(records, width=3840, height=2160, bits=10, require_fe=False):
@@ -161,6 +163,8 @@ def frames(records, width=3840, height=2160, bits=10, require_fe=False):
                 cur.lines.append(r.data[4:4 + r.wc])
         elif dt == DT_OB:
             cur.ob += 1
+            if r.complete and r.wc == line_bytes and len(r.data) == 4 + r.wc + 2:
+                cur.ob_lines.append(r.data[4:4 + r.wc])
         elif dt == DT_FE:
             yield finish(cur, r.lost, True)
             cur = None
@@ -211,12 +215,116 @@ def write_png(path, arr):
     with open(path, "wb") as f:
         f.write(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", zlib.compress(raw.tobytes(), 3)) + chunk(b"IEND", b""))
 
-def save_frame(frame, prefix, width, bayer):
+# Bayer positions of (R, G1, G2, B) in a 2x2 cell: (row, column).
+BAYER = {"RGGB": ((0, 0), (0, 1), (1, 0), (1, 1)), "BGGR": ((1, 1), (0, 1), (1, 0), (0, 0)),
+         "GRBG": ((0, 1), (0, 0), (1, 1), (1, 0)), "GBRG": ((1, 0), (0, 0), (1, 1), (0, 1))}
+
+def demosaic_bilinear_py(pix, bayer="RGGB"):
+    """Reference (slow, lists): full-resolution bilinear demosaic of a mosaic (list of rows) -> rows of (r, g, b).
+    Missing colours are the weighted mean of the neighbours of that colour (edges mirrored)."""
+    h, w = len(pix), len(pix[0])
+    (ry, rx), (g1y, g1x), (g2y, g2x), (by, bx) = BAYER[bayer]
+    def colour(y, x):
+        c = (y % 2, x % 2)
+        return 0 if c == (ry, rx) else 2 if c == (by, bx) else 1
+    def at(y, x):                                  # Mirror at the edges (parity kept).
+        y = -y if y < 0 else (2*h - 2 - y if y >= h else y)
+        x = -x if x < 0 else (2*w - 2 - x if x >= w else x)
+        return y, x
+    out = []
+    for y in range(h):
+        row = []
+        for x in range(w):
+            px = []
+            for ch in range(3):
+                num = 0.0
+                for dy in (-1, 0, 1):
+                    for dx in (-1, 0, 1):
+                        yy, xx = at(y + dy, x + dx)
+                        if colour(yy, xx) != ch:
+                            continue
+                        # Kernels: green [[0,1,0],[1,4,1],[0,1,0]], red/blue [[1,2,1],[2,4,2],[1,2,1]] (/4).
+                        k = (2 - abs(dy)) * (2 - abs(dx)) if ch != 1 else (0 if dy and dx else 4 if not dy and not dx else 1)
+                        num += k * pix[yy][xx]
+                px.append(num / 4.0)                   # The weights of the neighbours of a colour sum to 4.
+            row.append(tuple(px))
+        out.append(row)
+    return out
+
+def _conv3(a, k):
+    """3x3 filter of a float array, edges mirrored (numpy)."""
+    import numpy as np
+    h, w = a.shape
+    p, out = np.pad(a, 1, mode="reflect"), np.zeros_like(a)
+    for dy in range(3):
+        for dx in range(3):
+            if k[dy][dx]:
+                out += np.float32(k[dy][dx]) * p[dy:dy + h, dx:dx + w]
+    return out
+
+def demosaic_bilinear(f, bayer="RGGB"):
+    """Full-resolution bilinear demosaic of a float32 mosaic (h, w) -> (h, w, 3) float32 (numpy)."""
+    import numpy as np
+    h, w = f.shape
+    (ry, rx), (g1y, g1x), (g2y, g2x), (by, bx) = BAYER[bayer]
+    mr, mg, mb = (np.zeros((h, w), dtype=np.float32) for _ in range(3))
+    mr[ry::2, rx::2] = 1
+    mg[g1y::2, g1x::2] = 1; mg[g2y::2, g2x::2] = 1
+    mb[by::2, bx::2] = 1
+    krb = [[.25, .5, .25], [.5, 1, .5], [.25, .5, .25]]
+    kg  = [[0, .25, 0], [.25, 1, .25], [0, .25, 0]]
+    return np.stack([_conv3(f*mr, krb), _conv3(f*mg, kg), _conv3(f*mb, krb)], axis=-1)
+
+def demosaic_half_f(f, bayer="RGGB"):
+    """Half resolution: one RGB per 2x2 cell (green averaged), float32 (h/2, w/2, 3) (numpy)."""
+    import numpy as np
+    (ry, rx), (g1y, g1x), (g2y, g2x), (by, bx) = BAYER[bayer]
+    cell = lambda p: f[p[0]::2, p[1]::2]
+    return np.stack([cell((ry, rx)), (cell((g1y, g1x)) + cell((g2y, g2x))) / 2, cell((by, bx))], axis=-1)
+
+def estimate_black(frame, width):
+    """Black level in 10-bit counts: mean of the optical black lines (data type 0x37) of the frame. None when
+    they are missing or do not look like a black level."""
+    if not frame.ob_lines:
+        return None
+    px = unpack_raw10_py(b"".join(frame.ob_lines[:4]))
+    mean = sum(px) / len(px)
+    return mean if 0 <= mean < 400 else None
+
+def develop(img, bayer="RGGB", black=None, wb="gray", gamma=2.2, full=False, white_pct=99.7):
+    """10-bit mosaic (numpy uint16) -> (uint8 RGB image, info): black level subtracted, white balance, stretch, gamma.
+    wb: "gray" (gray world), "none", or (r, g, b) gains. black: counts, or None (1st percentile of the image)."""
+    import numpy as np
+    f = img.astype(np.float32)
+    if black is None:
+        black = float(np.percentile(f[::8, ::8], 1.0))
+    f = np.maximum(f - np.float32(black), 0)
+    rgb = demosaic_bilinear(f, bayer) if full else demosaic_half_f(f, bayer)
+    if wb == "gray":
+        means = rgb[::4, ::4].reshape(-1, 3).mean(axis=0) + 1e-6
+        gains = (means[1] / means).astype(np.float32)
+        gains = np.clip(gains, 0.25, 8.0)
+    elif wb == "none":
+        gains = np.ones(3, dtype=np.float32)
+    else:
+        gains = np.array(wb, dtype=np.float32)
+    rgb = rgb * gains
+    white = float(np.percentile(rgb[::4, ::4], white_pct)) + 1e-6
+    out = np.clip(rgb / white, 0, 1) ** np.float32(1.0 / gamma)
+    return (out * 255 + 0.5).astype(np.uint8), {"black": black, "gains": [float(g) for g in gains], "white": white}
+
+def save_frame(frame, prefix, width, args):
     import numpy as np
     img = unpack_raw10(frame.lines, width)
     np.save(f"{prefix}.npy", img)
     write_png(f"{prefix}_raw.png", (img >> 2).astype(np.uint8))
-    write_png(f"{prefix}.png", demosaic_half(img, bayer))
+    black = args.black if args.black is not None else estimate_black(frame, width)
+    wb = args.wb if args.wb in ("gray", "none") else tuple(float(v) for v in args.wb.split(","))
+    rgb, info = develop(img, args.bayer, black, wb, args.gamma, args.full)
+    write_png(f"{prefix}.png", rgb)
+    src = "set" if args.black is not None else ("optical black lines" if black is not None else "1st percentile")
+    print(f"  black level {info['black']:.1f} ({src}), white balance gains R {info['gains'][0]:.2f} G {info['gains'][1]:.2f} B {info['gains'][2]:.2f}, "
+          f"{'full' if args.full else 'half'} resolution, Bayer {args.bayer}")
     return img
 
 # Device ------------------------------------------------------------------------------------------
@@ -362,6 +470,29 @@ def selftest():
     recs, sts, used, stats = parse(junk)
     assert stats["resync"] >= 1 and len(recs) == 1 + 2 + height + 1 and recs[0].dt == DT_FS, stats
 
+    # 5b. Optical black lines are kept, black level estimated from them.
+    ob = _record(DT_OB, line_bytes, 0, bytes([3, 3, 3, 3, 0]*4))          # 16 pixels of 12 (3 << 2), 5 bytes per 4 pixels.
+    fl = list(frames(parse(_record(DT_FS, 20, 0, short=True) + ob + ob
+                           + b"".join(_record(DT_RAW10, line_bytes, 0) for _ in range(height))
+                           + _record(DT_FS, 21, 0, short=True))[0], width, height))
+    assert len(fl) == 1 and fl[0].ok and len(fl[0].ob_lines) == 2 and estimate_black(fl[0], width) == 12.0, fl
+    assert estimate_black(Frame(1, 0), width) is None
+
+    # 5c. Reference bilinear demosaic: a uniform colour is recovered exactly everywhere (edges included), all orders.
+    for order, ((ry, rx), (g1y, g1x), (g2y, g2x), (by, bx)) in BAYER.items():
+        scene = (100.0, 50.0, 10.0)
+        mosaic = [[0.0]*8 for _ in range(6)]
+        for y in range(6):
+            for x in range(8):
+                c = (y % 2, x % 2)
+                mosaic[y][x] = scene[0] if c == (ry, rx) else scene[2] if c == (by, bx) else scene[1]
+        out = demosaic_bilinear_py(mosaic, order)
+        assert all(abs(px[i] - scene[i]) < 1e-9 for row in out for px in row for i in range(3)), order
+    # A horizontal ramp in the red channel is interpolated linearly between two red sites.
+    ramp = [[(10.0*x if (y % 2, x % 2) == (0, 0) else 0.0) for x in range(8)] for y in range(6)]
+    out = demosaic_bilinear_py(ramp, "RGGB")
+    assert abs(out[0][3][0] - (10.0*2 + 10.0*4)/2) < 1e-9 and abs(out[0][2][0] - 20.0) < 1e-9, out[0][:4]
+
     # 6. RAW10 unpacking: the reference, then numpy (when installed) against it.
     line = bytes(range(10, 30))                    # 20 bytes = 16 pixels.
     ref  = unpack_raw10_py(line)
@@ -376,6 +507,23 @@ def selftest():
         assert list(img[0]) == ref and list(img[1]) == unpack_raw10_py(line[::-1])
         rgb = demosaic_half(np.arange(16*4, dtype=np.uint16).reshape(4, 16) * 16, "RGGB")
         assert rgb.shape == (2, 8, 3)
+        # The numpy bilinear demosaic equals the reference, and a green-tinted scene comes out balanced.
+        rng = np.random.RandomState(1)
+        mosaic = rng.randint(0, 1024, size=(6, 8)).astype(np.float32)
+        for order in BAYER:
+            ref = demosaic_bilinear_py(mosaic.tolist(), order)
+            got = demosaic_bilinear(mosaic, order)
+            assert got.shape == (6, 8, 3) and np.allclose(got, np.array(ref, dtype=np.float32), atol=1e-3), order
+        scene = np.zeros((64, 64), dtype=np.uint16)
+        scene[0::2, 0::2], scene[0::2, 1::2], scene[1::2, 0::2], scene[1::2, 1::2] = 60 + 10, 200 + 10, 200 + 10, 50 + 10   # RGGB, black 10.
+        for full in (False, True):
+            out, info = develop(scene, "RGGB", 10.0, "gray", 2.2, full)
+            m = out.reshape(-1, 3).mean(axis=0)
+            assert out.dtype == np.uint8 and out.shape == ((64, 64, 3) if full else (32, 32, 3)), out.shape
+            assert abs(m[0] - m[1]) < 3 and abs(m[2] - m[1]) < 3, (full, m)      # Gray world: balanced.
+            assert abs(info["gains"][0] - 200/60) < 1e-3 and abs(info["gains"][2] - 200/50) < 1e-3, info
+        out, info = develop(scene, "RGGB", 10.0, "none", 2.2, False)
+        assert out[..., 1].mean() > 1.3 * out[..., 0].mean(), "no white balance keeps the green cast"
         write_png("/tmp/_camera_selftest.png", rgb)
         data = open("/tmp/_camera_selftest.png", "rb").read()
         assert data[:8] == b"\x89PNG\r\n\x1a\n" and data.endswith(b"\x00\x00\x00\x00IEND\xaeB`\x82"), data[-12:]
@@ -411,12 +559,16 @@ def report(records, statuses, stats, frame_list, elapsed=None, nbytes=None, fail
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("cmd", choices=["capture", "parse", "selftest"])
-    parser.add_argument("file", nargs="?", help="Stream file (parse).")
+    parser.add_argument("cmd", choices=["capture", "parse", "develop", "selftest"])
+    parser.add_argument("file", nargs="?", help="Stream file (parse) or 10-bit frame .npy (develop).")
     parser.add_argument("--frames",   default=1, type=int, help="Frames to keep (capture).")
     parser.add_argument("--width",    default=3840, type=int)
     parser.add_argument("--height",   default=2160, type=int)
     parser.add_argument("--bayer",    default="RGGB", choices=["RGGB", "BGGR", "GRBG", "GBRG"], help="Colour filter order of the preview.")
+    parser.add_argument("--full",     action="store_true", help="Full-resolution bilinear demosaic (default: half resolution, one RGB per 2x2 cell).")
+    parser.add_argument("--wb",       default="gray", help="White balance: gray (gray world), none, or R,G,B gains.")
+    parser.add_argument("--black",    default=None, type=float, help="Black level in 10-bit counts (default: measured on the optical black lines).")
+    parser.add_argument("--gamma",    default=2.2, type=float, help="Gamma of the preview.")
     parser.add_argument("--out",      default="frame", help="Output prefix (frame_000.png/_raw.png/.npy).")
     parser.add_argument("--save-raw", default=None, help="Also save the received stream.")
     parser.add_argument("--require-fe", action="store_true", help="Keep only frames that have their frame end packet.")
@@ -429,6 +581,16 @@ def main():
         return
 
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    if args.cmd == "develop":
+        import numpy as np
+        img  = np.load(args.file)
+        wb   = args.wb if args.wb in ("gray", "none") else tuple(float(v) for v in args.wb.split(","))
+        rgb, info = develop(img, args.bayer, args.black, wb, args.gamma, args.full)
+        out  = os.path.splitext(args.file)[0] + "_dev.png"
+        write_png(out, rgb)
+        print(f"saved {out}: black level {info['black']:.1f}, gains R {info['gains'][0]:.2f} G {info['gains'][1]:.2f} B {info['gains'][2]:.2f}, "
+              f"{'full' if args.full else 'half'} resolution, Bayer {args.bayer}")
+        return
     if args.cmd == "capture":
         frame_bytes = (args.height + 22) * (args.width*10//8 + 6 + 8 + 4) + 128
         data, elapsed, failures = capture((args.frames + 2) * frame_bytes, queue=args.queue, timeout=args.timeout)
@@ -443,8 +605,8 @@ def main():
     kept = 0
     for f in frame_list:
         if f.ok and kept < args.frames:
-            save_frame(f, f"{args.out}_{kept:03d}", args.width, args.bayer)
-            print(f"saved {args.out}_{kept:03d}.png (half-resolution colour), _raw.png (Bayer as gray), .npy (10-bit)")
+            print(f"saved {args.out}_{kept:03d}.png (colour), _raw.png (Bayer as gray), .npy (10-bit):")
+            save_frame(f, f"{args.out}_{kept:03d}", args.width, args)
             kept += 1
     if kept == 0 and args.cmd == "capture":
         print("No complete frame: see the packet counts above (lost packets: the host did not read fast enough).")

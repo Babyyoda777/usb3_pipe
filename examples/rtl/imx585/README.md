@@ -127,8 +127,11 @@ line is received); a host stall of more than about 10 us loses packets.
 Start with a low frame rate (`--fps`, HMAX = the line period: the sustained data rate drops with it)
 and increase it: 30 fps is 315 MB/s, 20 % below what the USB link was measured to sustain. A frame
 is kept only when it has all its 2160 lines and the loss counter did not move between its frame
-start and its frame end. Preview: half-resolution colour PNG (one RGB per 2x2 Bayer cell), the
-Bayer data as a gray PNG and the 10-bit pixels as `.npy`.
+start and its frame end. Preview: colour PNG (black level from the optical black lines, gray-world white balance,
+gamma; half resolution, one RGB per 2x2 Bayer cell, or `--full` bilinear), the Bayer data as a gray
+PNG and the 10-bit pixels as `.npy` (`usb3_camera_capture.py develop frame_000.npy --full --bayer BGGR
+--wb 2.0,1.0,1.6` renders it again). A raw sensor looks green without white balance: the green pixels are
+the most sensitive.
 
 First image-stream run on hardware (5 fps, 52 MB/s): 43 MB received in 0.82 s, no packet dropped or
 cut by a full FIFO (high-water mark 4 words), but about one packet per frame was cut by the hardware
